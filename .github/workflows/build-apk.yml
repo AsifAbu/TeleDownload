@@ -46,13 +46,28 @@ jobs:
           pip install --upgrade pip setuptools wheel
           pip install buildozer cython
 
+      - name: Download Android SDK/NDK (first pass)
+        run: |
+          # Fetches SDK/NDK; may fail on buildozer's auto-picked preview build-tools, which we fix next.
+          yes | buildozer android debug || true
+
+      - name: Install pinned Android SDK packages
+        run: |
+          SDK=$HOME/.buildozer/android/platform/android-sdk
+          yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK --licenses > /dev/null || true
+          $SDK/tools/bin/sdkmanager --sdk_root=$SDK "platform-tools" "build-tools;34.0.0" "platforms;android-33"
+          sed -i 's/^android.skip_update = False/android.skip_update = True/' buildozer.spec
+
       - name: Build APK
         run: |
-          yes | buildozer android debug 2>&1 | tail -50
+          set -o pipefail
+          yes | buildozer android debug 2>&1 | tail -200
+          ls -l bin/
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: telegram-video-downloader-apk
           path: bin/*.apk
+          if-no-files-found: error
           retention-days: 30
