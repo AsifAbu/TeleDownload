@@ -7,7 +7,7 @@ source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,xml
 version = 1.0.0
 
-requirements = python3,kivy,telethon,pyaes,rsa,pyjnius
+requirements = python3,kivy,telethon,pyaes,rsa,pyasn1,pyjnius
 
 android.permissions = INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE,ACCESS_NETWORK_STATE
 android.api = 33
