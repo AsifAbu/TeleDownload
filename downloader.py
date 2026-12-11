@@ -1,0 +1,119 @@
+"""Telegram video downloader using Telethon (pure Python, Android-compatible)."""
+
+import asyncio
+import os
+import re
+from telethon import TelegramClient
+from telethon.errors import SessionPasswordNeededError
+
+
+class TelegramDownloader:
+    def __init__(self, api_id, api_hash, session_path):
+        self.api_id = int(api_id)
+        self.api_hash = str(api_hash)
+        self.client = TelegramClient(session_path, self.api_id, self.api_hash)
+        self._connected = False
+
+    async def connect(self):
+        await self.client.connect()
+        self._connected = True
+        return await self.client.is_user_authorized()
+
+    async def send_code(self, phone):
+        result = await self.client.send_code_request(phone)
+        return result.phone_code_hash
+
+    async def sign_in(self, phone, code, phone_code_hash=None, password=None):
+        try:
+            await self.client.sign_in(phone, code, phone_code_hash=phone_code_hash)
+        except SessionPasswordNeededError:
+            if password:
+                await self.client.sign_in(password=password)
+            else:
+                raise
+
+    async def is_authorized(self):
+        if not self._connected:
+            await self.connect()
+        return await self.client.is_user_authorized()
+
+    @staticmethod
+    def parse_link(link):
+        link = link.strip()
+
+        # https://t.me/c/CHATID/MSGID (private group/channel)
+        m = re.match(r'https?://t\.me/c/(\d+)/(\d+)', link)
+        if m:
+            chat_id = int('-100' + m.group(1))
+            msg_id = int(m.group(2))
+            return chat_id, msg_id
+
+        # https://t.me/USERNAME/MSGID (public channel/group)
+        m = re.match(r'https?://t\.me/([A-Za-z0-9_]+)/(\d+)', link)
+        if m:
+            username = m.group(1)
+            msg_id = int(m.group(2))
+            return username, msg_id
+
+        return None, None
+
+    async def get_video_info(self, link):
+        chat, msg_id = self.parse_link(link)
+        if chat is None:
+            return None
+
+        message = await self.client.get_messages(chat, ids=msg_id)
+        if not message or not message.media:
+            return None
+
+        filename = f"video_{msg_id}.mp4"
+        file_size = 0
+
+        if hasattr(message.media, 'document'):
+            doc = message.media.document
+            file_size = doc.size or 0
+            for attr in doc.attributes:
+                if hasattr(attr, 'file_name') and attr.file_name:
+                    filename = attr.file_name
+                    break
+
+        return {
+            'filename': filename,
+            'size': file_size,
+            'size_mb': round(file_size / (1024 * 1024), 1),
+            'caption': message.text or '',
+        }
+
+    async def download_video(self, link, output_dir, progress_callback=None):
+        chat, msg_id = self.parse_link(link)
+        if chat is None:
+            raise ValueError("Invalid Telegram link format")
+
+        message = await self.client.get_messages(chat, ids=msg_id)
+        if not message:
+            raise ValueError("Message not found. Are you a member of this group?")
+        if not message.media:
+            raise ValueError("This message has no media attached")
+
+        filename = f"video_{msg_id}.mp4"
+        if hasattr(message.media, 'document'):
+            for attr in message.media.document.attributes:
+                if hasattr(attr, 'file_name') and attr.file_name:
+                    filename = attr.file_name
+                    break
+
+        os.makedirs(output_dir, exist_ok=True)
+        filepath = os.path.join(output_dir, filename)
+
+        await self.client.download_media(
+            message,
+            file=filepath,
+            progress_callback=progress_callback
+        )
+
+        return filepath, filename
+
+    async def disconnect(self):
+        if self._connected:
+            await self.client.disconnect()
+            self._connected = False
