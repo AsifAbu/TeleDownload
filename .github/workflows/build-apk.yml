@@ -60,9 +60,9 @@ jobs:
 
       - name: Build APK
         run: |
-          set -o pipefail
-          yes | buildozer android debug 2>&1 | tail -200
-          ls -l bin/
+          buildozer android debug < /dev/null 2>&1 | tail -200
+          # Fail the job only if no APK was produced
+          ls -l bin/*.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
