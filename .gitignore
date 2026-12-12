@@ -6,3 +6,9 @@ bin/
 *.session
 config.json
 .env
+
+# Download queue runtime files (download_auth.json holds the login session)
+download_state.json
+download_auth.json
+download_commands/
+*.json.tmp

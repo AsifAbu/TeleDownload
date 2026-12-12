@@ -28,8 +28,9 @@ from kivy.uix.popup import Popup
 from kivy.core.window import Window
 from kivy.metrics import dp
 
-from downloader import DownloadCancelled, TelegramDownloader
-from service_files import CANCEL_FILE, JOB_FILE, STATUS_FILE, read_json, write_json
+from downloader import TelegramDownloader
+from service_files import (AUTH_FILE, STATE_FILE, pending_command_age, read_json,
+                           send_command, write_json)
 
 # Android-friendly colors
 BG_COLOR = (0.12, 0.12, 0.14, 1)
@@ -103,19 +104,30 @@ def get_download_path():
     raise OSError('No writable download folder found')
 
 
-def start_download_service():
-    """Start the foreground download service (see download_service.py)."""
-    from jnius import autoclass
-    activity = autoclass('org.kivy.android.PythonActivity').mActivity
-    service = autoclass('org.tgdownloader.tgvideodownloader.ServiceDownloader')
-    service.start(activity, '')
+_desktop_engine = None
 
 
-def stop_download_service():
-    from jnius import autoclass
-    activity = autoclass('org.kivy.android.PythonActivity').mActivity
-    service = autoclass('org.tgdownloader.tgvideodownloader.ServiceDownloader')
-    service.stop(activity)
+def start_download_engine():
+    """Make sure the download queue engine is running.
+
+    Android: start the foreground service (a no-op if it is already running).
+    Desktop: run the same engine in a background thread.
+    """
+    global _desktop_engine
+    if platform == 'android':
+        from jnius import autoclass
+        activity = autoclass('org.kivy.android.PythonActivity').mActivity
+        service = autoclass('org.tgdownloader.tgvideodownloader.ServiceDownloader')
+        service.start(activity, '')
+        return
+    if _desktop_engine is None or not _desktop_engine.is_alive():
+        from download_queue import DownloadManager
+
+        def _run():
+            asyncio.run(DownloadManager().run(keep_alive=True))
+
+        _desktop_engine = threading.Thread(target=_run, daemon=True)
+        _desktop_engine.start()
 
 
 def request_notification_permission():
@@ -126,19 +138,6 @@ def request_notification_permission():
     try:
         from android.permissions import request_permissions
         request_permissions(['android.permission.POST_NOTIFICATIONS'])
-    except Exception:
-        pass
-
-
-def scan_media_file(path):
-    """Tell Android about a new file so it shows up in Gallery / Files."""
-    if platform != 'android':
-        return
-    try:
-        from jnius import autoclass
-        activity = autoclass('org.kivy.android.PythonActivity').mActivity
-        scanner = autoclass('android.media.MediaScannerConnection')
-        scanner.scanFile(activity, [path], None, None)
     except Exception:
         pass
 
@@ -436,35 +435,114 @@ class VerifyScreen(Screen):
         async_bridge.run(do_verify(), on_success, on_error)
 
 
+STATE_TEXT = {
+    'queued': 'Waiting',
+    'downloading': 'Downloading',
+    'paused': 'Paused',
+    'done': 'Done',
+    'cancelled': 'Cancelled',
+    'error': 'Failed',
+}
+
+
+class QueueRow(BoxLayout):
+    """One file in the downloads list: name, progress, Pause/Resume + Cancel/Remove."""
+
+    def __init__(self, screen, item, **kwargs):
+        super().__init__(orientation='vertical', size_hint_y=None, height=dp(96),
+                         padding=(0, dp(4)), spacing=dp(2), **kwargs)
+        self.screen = screen
+        self.item_id = item['id']
+
+        self.name_label = make_label('', font_size=dp(14), height=dp(24),
+                                     shorten=True, shorten_from='center')
+        self.add_widget(self.name_label)
+        self.bar = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(12))
+        self.add_widget(self.bar)
+
+        bottom = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(44),
+                           spacing=dp(6))
+        self.info_label = make_label('', font_size=dp(12), color=HINT_COLOR, height=dp(44),
+                                     valign='middle')
+        bottom.add_widget(self.info_label)
+        self.toggle_btn = make_button('Pause', on_press=self.on_toggle, size_hint_x=None,
+                                      width=dp(90), height=dp(40), font_size=dp(14))
+        bottom.add_widget(self.toggle_btn)
+        self.close_btn = make_button('Cancel', on_press=self.on_close, size_hint_x=None,
+                                     width=dp(90), height=dp(40), font_size=dp(14),
+                                     background_color=ERROR_COLOR)
+        bottom.add_widget(self.close_btn)
+        self.add_widget(bottom)
+        self.update(item)
+
+    def update(self, item):
+        self.state = item['state']
+        size, received = item.get('size') or 0, item.get('received') or 0
+        self.name_label.text = item['filename']
+        self.bar.value = (received / size * 100) if size else 0
+        info = STATE_TEXT.get(self.state, self.state)
+        if self.state == 'error' and item.get('error'):
+            info = f"Failed: {item['error']}"
+        elif size:
+            info += f'  {received / 1048576:.1f} / {size / 1048576:.1f} MB'
+        self.info_label.text = info
+        self.info_label.color = ERROR_COLOR if self.state == 'error' else HINT_COLOR
+
+        finished = self.state in ('done', 'cancelled')
+        self.toggle_btn.opacity = 0 if finished else 1
+        self.toggle_btn.disabled = finished
+        self.toggle_btn.text = 'Resume' if self.state in ('paused', 'error') else 'Pause'
+        self.close_btn.text = 'Remove' if finished else 'Cancel'
+        self.close_btn.background_color = CARD_COLOR if finished else ERROR_COLOR
+
+    def on_toggle(self, *args):
+        if self.state in ('paused', 'error'):
+            self.screen.send('resume', id=self.item_id)
+        else:
+            self.screen.send('pause', id=self.item_id)
+
+    def on_close(self, *args):
+        if self.state in ('done', 'cancelled'):
+            self.screen.send('remove', id=self.item_id)
+        else:
+            self.screen.send('cancel', id=self.item_id)
+
+
 class MainScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         root = BoxLayout(orientation='vertical', padding=dp(16), spacing=dp(8))
 
         root.add_widget(make_label(
-            'Download Video',
-            font_size=dp(22), bold=True, height=dp(44),
+            'Download Video', font_size=dp(22), bold=True, height=dp(40),
         ))
-
         root.add_widget(make_label(
-            'Paste a message link (or a group link), tap Scan,\n'
-            'tick the files you want, then tap Download.',
-            font_size=dp(13), height=dp(44), color=HINT_COLOR,
+            'Paste a message or group link, tap Scan, tick files, tap Download.\n'
+            'You can keep adding links while files download.',
+            font_size=dp(12), height=dp(40), color=HINT_COLOR,
         ))
 
         self.link_input = make_input(hint='https://t.me/c/1234567890/123')
         self.link_input.bind(text=self._on_link_changed)
         root.add_widget(self.link_input)
 
+        top_buttons = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(50),
+                                spacing=dp(8))
         self.scan_btn = make_button('Scan', on_press=self.on_scan)
-        root.add_widget(self.scan_btn)
+        top_buttons.add_widget(self.scan_btn)
+        self.download_btn = make_button('Download', on_press=self.on_download)
+        top_buttons.add_widget(self.download_btn)
+        root.add_widget(top_buttons)
+
+        self.status_label = make_label('', font_size=dp(13), height=dp(28))
+        root.add_widget(self.status_label)
 
         # Scan results: "N files found" + Select all, then a checkbox list
-        header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(40))
-        self.results_label = make_label('', font_size=dp(14), color=HINT_COLOR)
+        header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(36))
+        self.results_label = make_label('', font_size=dp(14), color=HINT_COLOR, height=dp(36))
         header.add_widget(self.results_label)
         self.select_all_btn = Button(
-            text='Select all', size_hint=(None, None), size=(dp(120), dp(36)),
+            text='Select all', size_hint=(None, None), size=(dp(120), dp(34)),
             font_size=dp(14), background_color=CARD_COLOR, color=TEXT_COLOR,
             opacity=0, disabled=True,
         )
@@ -472,56 +550,57 @@ class MainScreen(Screen):
         header.add_widget(self.select_all_btn)
         root.add_widget(header)
 
-        results_scroll = ScrollView(size_hint_y=0.6)
+        results_scroll = ScrollView(size_hint_y=0.45)
         self.results_list = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(2))
         self.results_list.bind(minimum_height=self.results_list.setter('height'))
         results_scroll.add_widget(self.results_list)
         root.add_widget(results_scroll)
 
-        self.progress = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(16))
-        root.add_widget(self.progress)
-
-        self.progress_label = make_label('', font_size=dp(13), color=HINT_COLOR, height=dp(26))
-        root.add_widget(self.progress_label)
-
-        # Download + Cancel side by side; Cancel only shows while downloading.
-        buttons = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(50),
-                            spacing=dp(8))
-        self.download_btn = make_button('Download', on_press=self.on_download)
-        buttons.add_widget(self.download_btn)
-        self.cancel_btn = make_button(
-            'Cancel', on_press=self.on_cancel, background_color=ERROR_COLOR,
-            size_hint_x=0, opacity=0, disabled=True)
-        buttons.add_widget(self.cancel_btn)
-        root.add_widget(buttons)
-
-        self.status_label = make_label('', font_size=dp(14), height=dp(34))
-        root.add_widget(self.status_label)
-
-        # Downloaded files list
-        root.add_widget(make_label(
-            'Downloaded files:', font_size=dp(15), bold=True, height=dp(30),
-        ))
-
-        scroll = ScrollView(size_hint_y=0.4)
-        self.files_list = BoxLayout(
-            orientation='vertical', size_hint_y=None, spacing=dp(4),
+        # Downloads queue
+        queue_header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(36))
+        queue_header.add_widget(make_label(
+            'Downloads', font_size=dp(16), bold=True, height=dp(36)))
+        self.clear_btn = Button(
+            text='Clear finished', size_hint=(None, None), size=(dp(140), dp(34)),
+            font_size=dp(14), background_color=CARD_COLOR, color=TEXT_COLOR,
         )
-        self.files_list.bind(minimum_height=self.files_list.setter('height'))
-        scroll.add_widget(self.files_list)
-        root.add_widget(scroll)
+        self.clear_btn.bind(on_press=lambda *a: self.send('clear_finished'))
+        queue_header.add_widget(self.clear_btn)
+        root.add_widget(queue_header)
+
+        self.folder_label = make_label('', font_size=dp(11), color=HINT_COLOR, height=dp(20),
+                                       shorten=True, shorten_from='left')
+        root.add_widget(self.folder_label)
+
+        queue_scroll = ScrollView(size_hint_y=0.55)
+        self.queue_list = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(6))
+        self.queue_list.bind(minimum_height=self.queue_list.setter('height'))
+        queue_scroll.add_widget(self.queue_list)
+        root.add_widget(queue_scroll)
 
         self.add_widget(root)
 
         self.scan_chat = None
-        self.scan_rows = []   # [(item dict, CheckBox)]
-        self._busy = False
-        self._cancel_requested = False
+        self.scan_rows = []    # [(item dict, CheckBox)]
+        self.queue_rows = {}   # item id -> QueueRow
+        self._scanning = False
+        self._adding = False
+        self._empty_label = None
 
     def on_enter(self, *args):
-        self.refresh_files_list()
-        if not self._busy:
-            self.resume_job_watch()
+        try:
+            self.folder_label.text = f'Saved to: {get_download_path()}'
+        except Exception as e:
+            self.folder_label.text = f'Cannot open download folder: {e}'
+        self._poll_queue(0)
+        Clock.schedule_interval(self._poll_queue, 0.5)
+        # Paused/queued files from an earlier session: make sure the engine runs.
+        state = read_json(STATE_FILE) or {}
+        if any(i['state'] in ('queued', 'downloading') for i in state.get('items', [])):
+            start_download_engine()
+
+    def on_leave(self, *args):
+        Clock.unschedule(self._poll_queue)
 
     def set_link(self, link):
         self.link_input.text = link
@@ -532,14 +611,10 @@ class MainScreen(Screen):
         self.status_label.color = color
         self.status_label.text = text
 
-    def _set_busy(self, busy, downloading=False):
-        self._busy = busy
-        self.scan_btn.disabled = busy
-        self.download_btn.disabled = busy
-        self._show_cancel(busy and downloading)
-        self.select_all_btn.disabled = busy or not self.scan_rows
-        for _, cb in self.scan_rows:
-            cb.disabled = busy
+    def _update_buttons(self):
+        self.scan_btn.disabled = self._scanning
+        self.download_btn.disabled = self._scanning or self._adding
+        self.select_all_btn.disabled = self._scanning or not self.scan_rows
 
     def _on_link_changed(self, *args):
         # Results belong to the link they were scanned from.
@@ -561,7 +636,7 @@ class MainScreen(Screen):
     def _update_download_label(self, *args):
         if self.scan_rows:
             count = len(self._selected_items())
-            self.download_btn.text = f'Download selected ({count})'
+            self.download_btn.text = f'Download ({count})'
             all_on = count == len(self.scan_rows)
             self.select_all_btn.text = 'Select none' if all_on else 'Select all'
         else:
@@ -581,10 +656,11 @@ class MainScreen(Screen):
 
     def on_scan(self, *args):
         link = self._check_link()
-        if not link or self._busy:
+        if not link or self._scanning:
             return
         self._clear_scan()
-        self._set_busy(True)
+        self._scanning = True
+        self._update_buttons()
         is_group = TelegramDownloader.parse_link(link)[1] is None
         self._show_status(
             'Scanning the latest messages in the group...' if is_group else 'Scanning...')
@@ -604,25 +680,28 @@ class MainScreen(Screen):
                 self.select_all_btn.opacity = 1
             else:
                 self.results_label.text = 'No videos or files found'
-            self._set_busy(False)
+            self._scanning = False
+            self._update_buttons()
             self._update_download_label()
 
         def on_error(e):
-            self._set_busy(False)
+            self._scanning = False
+            self._update_buttons()
             self._show_status(f'Error: {e}', ERROR_COLOR)
 
         async_bridge.run(do_scan(), on_success, on_error)
 
     def _add_result_row(self, item, checked):
         row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(44))
-        cb = CheckBox(active=checked, size_hint_x=None, width=dp(44))
+        # Kivy's default checkbox art is dark grey: tint it so it shows on the dark theme.
+        cb = CheckBox(active=checked, size_hint_x=None, width=dp(44), color=(3, 3, 3, 1))
         cb.bind(active=self._update_download_label)
         row.add_widget(cb)
 
         size_mb = item['size'] / (1024 * 1024)
-        icon = 'Video' if item['is_video'] else 'File'
+        kind = 'Video' if item['is_video'] else 'File'
         lbl = make_label(
-            f"{item['filename']}\n[size={int(dp(11))}]{icon} - {size_mb:.1f} MB[/size]",
+            f"{item['filename']}\n[size={int(dp(11))}]{kind} - {size_mb:.1f} MB[/size]",
             font_size=dp(14), height=dp(44), markup=True, shorten=True,
             shorten_from='center',
         )
@@ -641,10 +720,10 @@ class MainScreen(Screen):
             cb.active = target
         self._update_download_label()
 
-    # ---- download --------------------------------------------------------
+    # ---- add to downloads ------------------------------------------------
 
     def on_download(self, *args):
-        if self._busy:
+        if self._adding:
             return
         if self.scan_rows:
             selected = self._selected_items()
@@ -653,7 +732,7 @@ class MainScreen(Screen):
                 return
             job_args = {'chat': self.scan_chat, 'msg_ids': [item['id'] for item in selected]}
         else:
-            # No scan: download everything the link points to (used by Share).
+            # No scan: add everything the link points to (used by Share).
             link = self._check_link()
             if not link:
                 return
@@ -668,224 +747,68 @@ class MainScreen(Screen):
             self._show_status(f'Error: {e}', ERROR_COLOR)
             return
 
-        self._cancel_requested = False
-        self._set_busy(True, downloading=True)
-        self.progress.value = 0
-        self.progress_label.text = ''
-        self._show_status('Starting download...')
-
-        if platform == 'android':
-            self._start_background_download(job_args, download_dir)
-        else:
-            self._download_in_app(job_args, download_dir)
-
-    def _show_progress(self, index, count, received, total):
-        if total and total > 0:
-            pct = received / total * 100
-            prefix = f'File {index} of {count}:  ' if count > 1 else ''
-            self._update_progress(
-                pct, f'{prefix}{received / 1048576:.1f} / {total / 1048576:.1f} MB')
-
-    def _download_finished(self, saved_names):
-        self._set_busy(False)
-        self.progress.value = 100
-        self.progress_label.text = 'Complete!'
-        if len(saved_names) == 1:
-            self._show_status(f'Saved: {saved_names[0]}', SUCCESS_COLOR)
-        else:
-            self._show_status(f'Saved {len(saved_names)} files', SUCCESS_COLOR)
-        self.refresh_files_list()
-
-    def _download_failed(self, error):
-        if isinstance(error, DownloadCancelled):
-            self._download_cancelled([name for _, name in error.saved])
-            return
-        self._set_busy(False)
-        self.progress.value = 0
-        self.progress_label.text = ''
-        self._show_status(f'Error: {error}', ERROR_COLOR)
-
-    # ---- cancel ----------------------------------------------------------
-
-    def _show_cancel(self, visible):
-        self.cancel_btn.size_hint_x = 0.4 if visible else 0
-        self.cancel_btn.opacity = 1 if visible else 0
-        self.cancel_btn.disabled = not visible
-        self.cancel_btn.text = 'Cancel'
-
-    def on_cancel(self, *args):
-        if not self._busy or self._cancel_requested:
-            return
-        self._cancel_requested = True
-        self.cancel_btn.disabled = True
-        self.cancel_btn.text = 'Cancelling...'
-        self._show_status('Cancelling...')
-        job_id = getattr(self, '_watched_job', None)
-        if platform == 'android' and job_id:
-            # Ask the service to stop; it deletes the partial file and reports
-            # back. If it doesn't answer (e.g. stuck connecting), force-stop it.
-            write_json(CANCEL_FILE, {'job_id': job_id})
-            Clock.schedule_once(lambda dt: self._force_cancel(job_id), 8)
-        # Desktop, or Android before the service started: the download code
-        # checks self._cancel_requested (see should_cancel / on_prepared).
-
-    def _force_cancel(self, job_id):
-        if getattr(self, '_watched_job', None) != job_id:
-            return  # the service already answered
-        stop_download_service()
-        Clock.unschedule(self._poll_status)
-        self._watched_job = None
-        status = read_json(STATUS_FILE) or {}
-        # The service was killed mid-file: delete the half-written file.
-        partial = status.get('current_path')
-        if partial:
-            try:
-                os.remove(partial)
-            except OSError:
-                pass
-        write_json(STATUS_FILE, dict(status, job_id=job_id, state='cancelled',
-                                     current_path=None))
-        self._download_cancelled(status.get('saved', []))
-
-    def _download_cancelled(self, saved_names):
-        self._set_busy(False)
-        self.progress.value = 0
-        self.progress_label.text = ''
-        if saved_names:
-            self._show_status(
-                f'Cancelled - {len(saved_names)} file(s) finished before cancel were kept',
-                HINT_COLOR)
-        else:
-            self._show_status('Download cancelled', HINT_COLOR)
-        self.refresh_files_list()
-
-    # Desktop: no background service, download in this process.
-    def _download_in_app(self, job_args, download_dir):
-        def progress_cb(*a):
-            Clock.schedule_once(lambda dt: self._show_progress(*a), 0)
-
-        def should_cancel():
-            return self._cancel_requested
-
-        async def do_download():
-            if 'link' in job_args:
-                return await downloader.download_video(
-                    job_args['link'], download_dir, progress_cb, should_cancel)
-            return await downloader.download_selected(
-                job_args['chat'], job_args['msg_ids'], download_dir, progress_cb,
-                should_cancel)
-
-        async_bridge.run(
-            do_download(),
-            lambda results: self._download_finished([name for _, name in results]),
-            self._download_failed)
-
-    # Android: hand the job to the foreground service so it survives the app
-    # being backgrounded, frozen or the screen being locked.
-    def _start_background_download(self, job_args, download_dir):
         request_notification_permission()
+        self._adding = True
+        self._update_buttons()
+        self._show_status('Adding to downloads...')
 
         async def prepare():
-            job = await downloader.prepare_job(**job_args)
-            job.update(
-                job_id=str(time.time()),
-                api_id=downloader.api_id,
-                api_hash=downloader.api_hash,
-                session=downloader.export_session(),
-                output_dir=download_dir,
-            )
-            return job
+            return await downloader.prepare_items(**job_args)
 
-        def on_prepared(job):
-            if self._cancel_requested:  # cancelled before the service started
-                self._download_cancelled([])
-                return
-            # Clear status/cancel files left by an earlier job.
-            for path in (STATUS_FILE, CANCEL_FILE):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-            write_json(JOB_FILE, job)
-            start_download_service()
-            self._watch_job(job['job_id'])
+        def on_success(items):
+            self._adding = False
+            self._update_buttons()
+            self.send('add', items=[dict(i, output_dir=download_dir) for i in items])
+            self._show_status(f'Added {len(items)} file(s) to downloads', SUCCESS_COLOR)
+            for _, cb in self.scan_rows:  # avoid adding the same files twice by accident
+                cb.active = False
 
-        async_bridge.run(prepare(), on_prepared, self._download_failed)
+        def on_error(e):
+            self._adding = False
+            self._update_buttons()
+            self._show_status(f'Error: {e}', ERROR_COLOR)
 
-    def _watch_job(self, job_id):
-        self._watched_job = job_id
-        if not self._cancel_requested:
-            self._show_status('Downloading in background - you can leave the app')
-        Clock.unschedule(self._poll_status)
-        Clock.schedule_interval(self._poll_status, 0.5)
+        async_bridge.run(prepare(), on_success, on_error)
 
-    def _poll_status(self, dt):
-        status = read_json(STATUS_FILE)
-        if not status or status.get('job_id') != getattr(self, '_watched_job', None):
-            return  # service not started yet
-        if status['state'] == 'running':
-            self._show_progress(status['index'], status['count'],
-                                status['received'], status['total'])
-            return
-        Clock.unschedule(self._poll_status)
-        self._watched_job = None
-        if status['state'] == 'done':
-            self._download_finished(status['saved'])
-        elif status['state'] == 'cancelled':
-            self._download_cancelled(status.get('saved', []))
-        else:
-            self._download_failed(status['error'])
+    # ---- downloads queue -------------------------------------------------
 
-    def resume_job_watch(self):
-        """After the app restarts, pick up a download still running in the service."""
-        status = read_json(STATUS_FILE)
-        if status and status.get('state') == 'running':
-            self._cancel_requested = False
-            self._set_busy(True, downloading=True)
-            self._watch_job(status['job_id'])
+    def send(self, op, **data):
+        """Send a queue command to the download engine and make sure it runs."""
+        if downloader is not None and op in ('add', 'resume'):
+            # The engine has its own Telegram connection; give it the login.
+            write_json(AUTH_FILE, {'api_id': downloader.api_id,
+                                   'api_hash': downloader.api_hash,
+                                   'session': downloader.export_session()})
+        send_command(op, **data)
+        start_download_engine()
+        Clock.schedule_once(self._poll_queue, 0.4)
 
-    def _update_progress(self, pct, text):
-        self.progress.value = pct
-        self.progress_label.text = text
+    def _poll_queue(self, dt):
+        # A command the engine hasn't picked up (it was just exiting): restart it.
+        age = pending_command_age()
+        if age is not None and age > 2:
+            start_download_engine()
 
-    def refresh_files_list(self):
-        self.files_list.clear_widgets()
-        try:
-            download_dir = get_download_path()
-            files = sorted(
-                (f for f in os.listdir(download_dir) if not f.startswith('.')),
-                reverse=True,
-            )
-        except Exception as e:
-            self.files_list.add_widget(make_label(
-                f'  Cannot open download folder: {e}',
-                font_size=dp(13), color=ERROR_COLOR, height=dp(32),
-            ))
-            return
+        items = (read_json(STATE_FILE) or {}).get('items', [])
+        ids = [i['id'] for i in items]
+        for item_id in list(self.queue_rows):
+            if item_id not in ids:
+                self.queue_list.remove_widget(self.queue_rows.pop(item_id))
+        for item in items:
+            row = self.queue_rows.get(item['id'])
+            if row is None:
+                row = self.queue_rows[item['id']] = QueueRow(self, item)
+                self.queue_list.add_widget(row)
+            else:
+                row.update(item)
 
-        self.files_list.add_widget(make_label(
-            f'  Saved to: {download_dir}',
-            font_size=dp(12), color=HINT_COLOR, height=dp(28),
-        ))
-        for fname in files[:50]:
-            fpath = os.path.join(download_dir, fname)
-            try:
-                size_mb = os.path.getsize(fpath) / (1024 * 1024)
-            except OSError:
-                continue
-            lbl = make_label(
-                f'  {fname}  ({size_mb:.1f} MB)',
-                font_size=dp(13),
-                height=dp(32),
-                color=(0.8, 0.8, 0.85, 1),
-            )
-            self.files_list.add_widget(lbl)
-
-        if not files:
-            self.files_list.add_widget(make_label(
-                '  No videos downloaded yet',
-                font_size=dp(13), color=HINT_COLOR, height=dp(32),
-            ))
+        if not items and self._empty_label is None:
+            self._empty_label = make_label('  No downloads yet', font_size=dp(13),
+                                           color=HINT_COLOR, height=dp(32))
+            self.queue_list.add_widget(self._empty_label)
+        elif items and self._empty_label is not None:
+            self.queue_list.remove_widget(self._empty_label)
+            self._empty_label = None
 
 
 # ---------------------------------------------------------------------------

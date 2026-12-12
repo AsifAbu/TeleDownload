@@ -1,7 +1,12 @@
-"""Files shared by the app and the download service (separate processes)."""
+"""Files shared by the app and the download service (separate processes).
+
+The app never edits the queue directly: it drops command files into
+COMMANDS_DIR and the service (the only writer of STATE_FILE) applies them.
+"""
 
 import json
 import os
+import time
 
 
 def _private_dir():
@@ -12,10 +17,12 @@ def _private_dir():
         return os.path.dirname(os.path.abspath(__file__))
 
 
-JOB_FILE = os.path.join(_private_dir(), 'download_job.json')
-STATUS_FILE = os.path.join(_private_dir(), 'download_status.json')
-# Holds the job_id the user cancelled; the service polls it while downloading.
-CANCEL_FILE = os.path.join(_private_dir(), 'download_cancel.json')
+# Queue state, written only by the download engine: {"items": [...]}
+STATE_FILE = os.path.join(_private_dir(), 'download_state.json')
+# One JSON file per command from the app, applied in name (= time) order.
+COMMANDS_DIR = os.path.join(_private_dir(), 'download_commands')
+# Login for the engine's own Telegram connection (as private as the session file).
+AUTH_FILE = os.path.join(_private_dir(), 'download_auth.json')
 
 
 def write_json(path, data):
@@ -32,3 +39,22 @@ def read_json(path):
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+def send_command(op, **data):
+    """Queue a command for the download engine (add/pause/resume/cancel/...)."""
+    os.makedirs(COMMANDS_DIR, exist_ok=True)
+    name = f'{time.time_ns()}_{op}.json'
+    write_json(os.path.join(COMMANDS_DIR, name), dict(data, op=op))
+
+
+def pending_command_age():
+    """Seconds since the oldest unprocessed command was written, or None."""
+    try:
+        names = [n for n in os.listdir(COMMANDS_DIR) if n.endswith('.json')]
+    except OSError:
+        return None
+    if not names:
+        return None
+    oldest_ns = min(int(n.split('_', 1)[0]) for n in names)
+    return (time.time_ns() - oldest_ns) / 1e9

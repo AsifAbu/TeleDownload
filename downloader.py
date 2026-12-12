@@ -7,12 +7,8 @@ from telethon import TelegramClient, utils
 from telethon.errors import SessionPasswordNeededError
 
 
-class DownloadCancelled(Exception):
-    """The user cancelled; `saved` lists the (filepath, filename) already finished."""
-
-    def __init__(self, saved):
-        super().__init__('Download cancelled')
-        self.saved = list(saved)
+# Downloads are fetched in chunks of this size; resume offsets align to it.
+RESUME_CHUNK = 512 * 1024
 
 
 class TelegramDownloader:
@@ -198,79 +194,29 @@ class TelegramDownloader:
                 items.append(self._scan_item(message))
         return chat, items, True
 
-    @staticmethod
-    def _unique_path(output_dir, filename, msg_id):
-        """Avoid overwriting: many group files share names like 'video.mp4'."""
-        path = os.path.join(output_dir, filename)
-        if os.path.exists(path):
-            stem, ext = os.path.splitext(filename)
-            filename = f"{stem}_{msg_id}{ext}"
-            path = os.path.join(output_dir, filename)
-        return path, filename
+    async def prepare_items(self, link=None, chat=None, msg_ids=None):
+        """Turn a link (whole post) or scanned chat + msg_ids into queue items.
 
-    async def _download_messages(self, messages, output_dir, progress_callback=None,
-                                 should_cancel=None, on_current_file=None):
-        """Download messages one by one.
-
-        `should_cancel()` is checked before each file and on every progress
-        update; when it returns True the current file is stopped and deleted
-        and DownloadCancelled is raised, carrying the files already finished.
-        `on_current_file(path)` is told which file is being written (None when
-        it is complete), so a force-stopped process's partial file can be found.
-        """
-        os.makedirs(output_dir, exist_ok=True)
-        results = []
-        for index, msg in enumerate(messages, start=1):
-            if should_cancel and should_cancel():
-                raise DownloadCancelled(results)
-            filepath, filename = self._unique_path(
-                output_dir, self._filename_for(msg), msg.id)
-
-            def _progress(received, total, index=index):
-                # Raising here aborts Telethon's transfer loop mid-file.
-                if should_cancel and should_cancel():
-                    raise DownloadCancelled(results)
-                if progress_callback:
-                    progress_callback(index, len(messages), received, total)
-
-            if on_current_file:
-                on_current_file(filepath)
-            try:
-                await self.client.download_media(msg, file=filepath, progress_callback=_progress)
-            except BaseException:
-                # Don't leave a half-written file behind (cancel or error).
-                try:
-                    os.remove(filepath)
-                except OSError:
-                    pass
-                raise
-            if on_current_file:
-                on_current_file(None)
-            results.append((filepath, filename))
-        return results
-
-    async def download_selected(self, chat, msg_ids, output_dir, progress_callback=None,
-                                should_cancel=None, on_current_file=None):
-        """Download the scanned files the user ticked, in the order given."""
-        messages = await self.client.get_messages(chat, ids=list(msg_ids))
-        messages = [m for m in messages if m and m.media]
-        if not messages:
-            raise ValueError("The selected messages no longer exist")
-        return await self._download_messages(
-            messages, output_dir, progress_callback, should_cancel, on_current_file)
-
-    async def prepare_job(self, link=None, chat=None, msg_ids=None):
-        """Resolve a download into plain JSON data for the background service.
-
-        The service starts with an empty entity cache, so it can't look up a
-        private group by id; resolve the peer (with its access hash) here.
-        Pass either a message link, or chat + msg_ids from a scan.
+        Items are plain JSON so the background service, which has its own
+        Telegram connection and an empty entity cache, can download them: the
+        chat is stored as a resolved peer (with its access hash).
         """
         if msg_ids is None:
             chat, messages = await self._link_messages(link)
-            msg_ids = [m.id for m in messages]
-        peer = await self.client.get_input_entity(chat)
-        return {'peer': self.peer_to_dict(peer), 'msg_ids': list(msg_ids)}
+        else:
+            messages = await self.client.get_messages(chat, ids=list(msg_ids))
+            messages = [m for m in messages if m and m.media]
+            if not messages:
+                raise ValueError("The selected messages no longer exist")
+        peer = self.peer_to_dict(await self.client.get_input_entity(chat))
+        key = f"{peer['type']}{peer['id']}"
+        return [{
+            'id': f'{key}_{m.id}',
+            'peer': peer,
+            'msg_id': m.id,
+            'filename': self._filename_for(m),
+            'size': (m.file.size if m.file else 0) or 0,
+        } for m in messages]
 
     @staticmethod
     def peer_to_dict(peer):
@@ -292,16 +238,45 @@ class TelegramDownloader:
             return types.InputPeerChat(data['id'])
         return types.InputPeerUser(data['id'], data['hash'])
 
-    async def download_video(self, link, output_dir, progress_callback=None,
-                             should_cancel=None):
-        """Download every file a message link points to (the whole album).
+    async def download_resumable(self, chat, msg_id, filepath, progress=None):
+        """Download one message's file, continuing a partial file if present.
 
-        Returns a list of (filepath, filename). progress_callback is called as
-        (file_index, file_count, received_bytes, total_bytes).
+        progress(received, total) is called after every chunk; if it returns
+        False the download stops (pause/cancel) and the partial file is kept
+        for the caller to resume or delete. Returns True when complete.
         """
-        _, messages = await self._link_messages(link)
-        return await self._download_messages(
-            messages, output_dir, progress_callback, should_cancel)
+        # Re-fetch the message: file references expire, e.g. after a long pause.
+        message = await self.client.get_messages(chat, ids=msg_id)
+        if not message or not message.media:
+            raise ValueError("Message no longer exists")
+        os.makedirs(os.path.dirname(filepath) or '.', exist_ok=True)
+
+        doc = getattr(message.media, 'document', None)
+        if doc is None:
+            # Photos etc. are small: download whole, no resume.
+            await self.client.download_media(message, file=filepath)
+            return True
+
+        size = doc.size or 0
+        exists = os.path.exists(filepath)
+        offset = os.path.getsize(filepath) if exists else 0
+        if size and offset == size:
+            return True
+        # Telegram only serves chunks at offsets aligned to the request size.
+        offset -= offset % RESUME_CHUNK
+        with open(filepath, 'r+b' if exists else 'wb') as f:
+            f.truncate(offset)
+            f.seek(offset)
+            received = offset
+            if progress and progress(received, size) is False:
+                return False
+            async for chunk in self.client.iter_download(
+                    doc, offset=offset, request_size=RESUME_CHUNK, file_size=size):
+                f.write(chunk)
+                received += len(chunk)
+                if progress and progress(received, size) is False:
+                    return False
+        return True
 
     async def disconnect(self):
         if self._connected:
