@@ -14,6 +14,8 @@ def _private_dir():
 
 JOB_FILE = os.path.join(_private_dir(), 'download_job.json')
 STATUS_FILE = os.path.join(_private_dir(), 'download_status.json')
+# Holds the job_id the user cancelled; the service polls it while downloading.
+CANCEL_FILE = os.path.join(_private_dir(), 'download_cancel.json')
 
 
 def write_json(path, data):

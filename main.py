@@ -28,8 +28,8 @@ from kivy.uix.popup import Popup
 from kivy.core.window import Window
 from kivy.metrics import dp
 
-from downloader import TelegramDownloader
-from service_files import JOB_FILE, STATUS_FILE, read_json, write_json
+from downloader import DownloadCancelled, TelegramDownloader
+from service_files import CANCEL_FILE, JOB_FILE, STATUS_FILE, read_json, write_json
 
 # Android-friendly colors
 BG_COLOR = (0.12, 0.12, 0.14, 1)
@@ -109,6 +109,13 @@ def start_download_service():
     activity = autoclass('org.kivy.android.PythonActivity').mActivity
     service = autoclass('org.tgdownloader.tgvideodownloader.ServiceDownloader')
     service.start(activity, '')
+
+
+def stop_download_service():
+    from jnius import autoclass
+    activity = autoclass('org.kivy.android.PythonActivity').mActivity
+    service = autoclass('org.tgdownloader.tgvideodownloader.ServiceDownloader')
+    service.stop(activity)
 
 
 def request_notification_permission():
@@ -477,8 +484,16 @@ class MainScreen(Screen):
         self.progress_label = make_label('', font_size=dp(13), color=HINT_COLOR, height=dp(26))
         root.add_widget(self.progress_label)
 
+        # Download + Cancel side by side; Cancel only shows while downloading.
+        buttons = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(50),
+                            spacing=dp(8))
         self.download_btn = make_button('Download', on_press=self.on_download)
-        root.add_widget(self.download_btn)
+        buttons.add_widget(self.download_btn)
+        self.cancel_btn = make_button(
+            'Cancel', on_press=self.on_cancel, background_color=ERROR_COLOR,
+            size_hint_x=0, opacity=0, disabled=True)
+        buttons.add_widget(self.cancel_btn)
+        root.add_widget(buttons)
 
         self.status_label = make_label('', font_size=dp(14), height=dp(34))
         root.add_widget(self.status_label)
@@ -501,6 +516,7 @@ class MainScreen(Screen):
         self.scan_chat = None
         self.scan_rows = []   # [(item dict, CheckBox)]
         self._busy = False
+        self._cancel_requested = False
 
     def on_enter(self, *args):
         self.refresh_files_list()
@@ -516,10 +532,11 @@ class MainScreen(Screen):
         self.status_label.color = color
         self.status_label.text = text
 
-    def _set_busy(self, busy):
+    def _set_busy(self, busy, downloading=False):
         self._busy = busy
         self.scan_btn.disabled = busy
         self.download_btn.disabled = busy
+        self._show_cancel(busy and downloading)
         self.select_all_btn.disabled = busy or not self.scan_rows
         for _, cb in self.scan_rows:
             cb.disabled = busy
@@ -651,7 +668,8 @@ class MainScreen(Screen):
             self._show_status(f'Error: {e}', ERROR_COLOR)
             return
 
-        self._set_busy(True)
+        self._cancel_requested = False
+        self._set_busy(True, downloading=True)
         self.progress.value = 0
         self.progress_label.text = ''
         self._show_status('Starting download...')
@@ -679,21 +697,75 @@ class MainScreen(Screen):
         self.refresh_files_list()
 
     def _download_failed(self, error):
+        if isinstance(error, DownloadCancelled):
+            self._download_cancelled([name for _, name in error.saved])
+            return
         self._set_busy(False)
         self.progress.value = 0
         self.progress_label.text = ''
         self._show_status(f'Error: {error}', ERROR_COLOR)
+
+    # ---- cancel ----------------------------------------------------------
+
+    def _show_cancel(self, visible):
+        self.cancel_btn.size_hint_x = 0.4 if visible else 0
+        self.cancel_btn.opacity = 1 if visible else 0
+        self.cancel_btn.disabled = not visible
+        self.cancel_btn.text = 'Cancel'
+
+    def on_cancel(self, *args):
+        if not self._busy or self._cancel_requested:
+            return
+        self._cancel_requested = True
+        self.cancel_btn.disabled = True
+        self.cancel_btn.text = 'Cancelling...'
+        self._show_status('Cancelling...')
+        job_id = getattr(self, '_watched_job', None)
+        if platform == 'android' and job_id:
+            # Ask the service to stop; it deletes the partial file and reports
+            # back. If it doesn't answer (e.g. stuck connecting), force-stop it.
+            write_json(CANCEL_FILE, {'job_id': job_id})
+            Clock.schedule_once(lambda dt: self._force_cancel(job_id), 8)
+        # Desktop, or Android before the service started: the download code
+        # checks self._cancel_requested (see should_cancel / on_prepared).
+
+    def _force_cancel(self, job_id):
+        if getattr(self, '_watched_job', None) != job_id:
+            return  # the service already answered
+        stop_download_service()
+        Clock.unschedule(self._poll_status)
+        self._watched_job = None
+        status = read_json(STATUS_FILE) or {}
+        write_json(STATUS_FILE, dict(status, job_id=job_id, state='cancelled'))
+        self._download_cancelled(status.get('saved', []))
+
+    def _download_cancelled(self, saved_names):
+        self._set_busy(False)
+        self.progress.value = 0
+        self.progress_label.text = ''
+        if saved_names:
+            self._show_status(
+                f'Cancelled - {len(saved_names)} file(s) finished before cancel were kept',
+                HINT_COLOR)
+        else:
+            self._show_status('Download cancelled', HINT_COLOR)
+        self.refresh_files_list()
 
     # Desktop: no background service, download in this process.
     def _download_in_app(self, job_args, download_dir):
         def progress_cb(*a):
             Clock.schedule_once(lambda dt: self._show_progress(*a), 0)
 
+        def should_cancel():
+            return self._cancel_requested
+
         async def do_download():
             if 'link' in job_args:
-                return await downloader.download_video(job_args['link'], download_dir, progress_cb)
+                return await downloader.download_video(
+                    job_args['link'], download_dir, progress_cb, should_cancel)
             return await downloader.download_selected(
-                job_args['chat'], job_args['msg_ids'], download_dir, progress_cb)
+                job_args['chat'], job_args['msg_ids'], download_dir, progress_cb,
+                should_cancel)
 
         async_bridge.run(
             do_download(),
@@ -717,11 +789,15 @@ class MainScreen(Screen):
             return job
 
         def on_prepared(job):
-            # Clear any status left by an earlier job before the service starts.
-            try:
-                os.remove(STATUS_FILE)
-            except OSError:
-                pass
+            if self._cancel_requested:  # cancelled before the service started
+                self._download_cancelled([])
+                return
+            # Clear status/cancel files left by an earlier job.
+            for path in (STATUS_FILE, CANCEL_FILE):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
             write_json(JOB_FILE, job)
             start_download_service()
             self._watch_job(job['job_id'])
@@ -730,7 +806,8 @@ class MainScreen(Screen):
 
     def _watch_job(self, job_id):
         self._watched_job = job_id
-        self._show_status('Downloading in background - you can leave the app')
+        if not self._cancel_requested:
+            self._show_status('Downloading in background - you can leave the app')
         Clock.unschedule(self._poll_status)
         Clock.schedule_interval(self._poll_status, 0.5)
 
@@ -746,6 +823,8 @@ class MainScreen(Screen):
         self._watched_job = None
         if status['state'] == 'done':
             self._download_finished(status['saved'])
+        elif status['state'] == 'cancelled':
+            self._download_cancelled(status.get('saved', []))
         else:
             self._download_failed(status['error'])
 
@@ -753,7 +832,8 @@ class MainScreen(Screen):
         """After the app restarts, pick up a download still running in the service."""
         status = read_json(STATUS_FILE)
         if status and status.get('state') == 'running':
-            self._set_busy(True)
+            self._cancel_requested = False
+            self._set_busy(True, downloading=True)
             self._watch_job(status['job_id'])
 
     def _update_progress(self, pct, text):

@@ -7,6 +7,14 @@ from telethon import TelegramClient, utils
 from telethon.errors import SessionPasswordNeededError
 
 
+class DownloadCancelled(Exception):
+    """The user cancelled; `saved` lists the (filepath, filename) already finished."""
+
+    def __init__(self, saved):
+        super().__init__('Download cancelled')
+        self.saved = list(saved)
+
+
 class TelegramDownloader:
     def __init__(self, api_id, api_hash, session):
         """`session` is a session file path or a Telethon Session (e.g. StringSession)."""
@@ -200,28 +208,50 @@ class TelegramDownloader:
             path = os.path.join(output_dir, filename)
         return path, filename
 
-    async def _download_messages(self, messages, output_dir, progress_callback=None):
+    async def _download_messages(self, messages, output_dir, progress_callback=None,
+                                 should_cancel=None):
+        """Download messages one by one.
+
+        `should_cancel()` is checked before each file and on every progress
+        update; when it returns True the current file is stopped and deleted
+        and DownloadCancelled is raised, carrying the files already finished.
+        """
         os.makedirs(output_dir, exist_ok=True)
         results = []
         for index, msg in enumerate(messages, start=1):
+            if should_cancel and should_cancel():
+                raise DownloadCancelled(results)
             filepath, filename = self._unique_path(
                 output_dir, self._filename_for(msg), msg.id)
 
             def _progress(received, total, index=index):
+                # Raising here aborts Telethon's transfer loop mid-file.
+                if should_cancel and should_cancel():
+                    raise DownloadCancelled(results)
                 if progress_callback:
                     progress_callback(index, len(messages), received, total)
 
-            await self.client.download_media(msg, file=filepath, progress_callback=_progress)
+            try:
+                await self.client.download_media(msg, file=filepath, progress_callback=_progress)
+            except BaseException:
+                # Don't leave a half-written file behind (cancel or error).
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+                raise
             results.append((filepath, filename))
         return results
 
-    async def download_selected(self, chat, msg_ids, output_dir, progress_callback=None):
+    async def download_selected(self, chat, msg_ids, output_dir, progress_callback=None,
+                                should_cancel=None):
         """Download the scanned files the user ticked, in the order given."""
         messages = await self.client.get_messages(chat, ids=list(msg_ids))
         messages = [m for m in messages if m and m.media]
         if not messages:
             raise ValueError("The selected messages no longer exist")
-        return await self._download_messages(messages, output_dir, progress_callback)
+        return await self._download_messages(
+            messages, output_dir, progress_callback, should_cancel)
 
     async def prepare_job(self, link=None, chat=None, msg_ids=None):
         """Resolve a download into plain JSON data for the background service.
@@ -256,14 +286,16 @@ class TelegramDownloader:
             return types.InputPeerChat(data['id'])
         return types.InputPeerUser(data['id'], data['hash'])
 
-    async def download_video(self, link, output_dir, progress_callback=None):
+    async def download_video(self, link, output_dir, progress_callback=None,
+                             should_cancel=None):
         """Download every file a message link points to (the whole album).
 
         Returns a list of (filepath, filename). progress_callback is called as
         (file_index, file_count, received_bytes, total_bytes).
         """
         _, messages = await self._link_messages(link)
-        return await self._download_messages(messages, output_dir, progress_callback)
+        return await self._download_messages(
+            messages, output_dir, progress_callback, should_cancel)
 
     async def disconnect(self):
         if self._connected:

@@ -17,8 +17,8 @@ import traceback
 
 from telethon.sessions import StringSession
 
-from downloader import TelegramDownloader
-from service_files import JOB_FILE, STATUS_FILE, write_json
+from downloader import DownloadCancelled, TelegramDownloader
+from service_files import CANCEL_FILE, JOB_FILE, STATUS_FILE, read_json, write_json
 
 
 def _android_service():
@@ -66,6 +66,23 @@ class StatusWriter:
         write_json(STATUS_FILE, self.status)
 
 
+class CancelCheck:
+    """True once the app has asked to cancel this job (checked <= ~3x/second)."""
+
+    def __init__(self, job_id):
+        self.job_id = job_id
+        self._last = 0
+        self._cancelled = False
+
+    def __call__(self):
+        now = time.monotonic()
+        if not self._cancelled and now - self._last >= 0.3:
+            self._last = now
+            data = read_json(CANCEL_FILE)
+            self._cancelled = bool(data and data.get('job_id') == self.job_id)
+        return self._cancelled
+
+
 async def run_job(job, status):
     client = TelegramDownloader(job['api_id'], job['api_hash'],
                                 StringSession(job['session']))
@@ -74,7 +91,8 @@ async def run_job(job, status):
             raise ValueError('Not logged in. Open the app and log in again.')
         peer = TelegramDownloader.peer_from_dict(job['peer'])
         return await client.download_selected(
-            peer, job['msg_ids'], job['output_dir'], status.progress)
+            peer, job['msg_ids'], job['output_dir'], status.progress,
+            should_cancel=CancelCheck(job['job_id']))
     finally:
         await client.disconnect()
 
@@ -93,11 +111,19 @@ def main():
         for path, _ in results:
             _media_scan(service, path)
         status.status.update(state='done', saved=[name for _, name in results])
+    except DownloadCancelled as exc:
+        for path, _ in exc.saved:
+            _media_scan(service, path)
+        status.status.update(state='cancelled', saved=[name for _, name in exc.saved])
     except Exception as exc:
         traceback.print_exc()
         status.status.update(state='error', error=str(exc) or type(exc).__name__)
     finally:
         status.flush()
+        try:
+            os.remove(CANCEL_FILE)
+        except OSError:
+            pass
         if wake_lock is not None:
             wake_lock.release()
         service.stopSelf()
