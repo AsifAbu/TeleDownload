@@ -8,6 +8,7 @@ import os
 import json
 import asyncio
 import threading
+import time
 import traceback
 from functools import partial
 
@@ -20,6 +21,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
 from kivy.uix.textinput import TextInput
 from kivy.uix.button import Button
+from kivy.uix.checkbox import CheckBox
 from kivy.uix.progressbar import ProgressBar
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.popup import Popup
@@ -27,6 +29,7 @@ from kivy.core.window import Window
 from kivy.metrics import dp
 
 from downloader import TelegramDownloader
+from service_files import JOB_FILE, STATUS_FILE, read_json, write_json
 
 # Android-friendly colors
 BG_COLOR = (0.12, 0.12, 0.14, 1)
@@ -98,6 +101,26 @@ def get_download_path():
             _download_path = path
             return path
     raise OSError('No writable download folder found')
+
+
+def start_download_service():
+    """Start the foreground download service (see download_service.py)."""
+    from jnius import autoclass
+    activity = autoclass('org.kivy.android.PythonActivity').mActivity
+    service = autoclass('org.tgdownloader.tgvideodownloader.ServiceDownloader')
+    service.start(activity, '')
+
+
+def request_notification_permission():
+    """Android 13+ hides the 'Downloading' notification unless allowed.
+    The download runs either way; this only makes it visible."""
+    if platform != 'android':
+        return
+    try:
+        from android.permissions import request_permissions
+        request_permissions(['android.permission.POST_NOTIFICATIONS'])
+    except Exception:
+        pass
 
 
 def scan_media_file(path):
@@ -409,46 +432,63 @@ class VerifyScreen(Screen):
 class MainScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        root = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(12))
+        root = BoxLayout(orientation='vertical', padding=dp(16), spacing=dp(8))
 
         root.add_widget(make_label(
             'Download Video',
-            font_size=dp(22), bold=True, height=dp(50),
+            font_size=dp(22), bold=True, height=dp(44),
         ))
 
         root.add_widget(make_label(
-            'Paste a Telegram message link, or share a link\nfrom Telegram to this app.',
-            font_size=dp(13), height=dp(50), color=HINT_COLOR,
+            'Paste a message link (or a group link), tap Scan,\n'
+            'tick the files you want, then tap Download.',
+            font_size=dp(13), height=dp(44), color=HINT_COLOR,
         ))
 
-        root.add_widget(make_label('Telegram Link'))
-        self.link_input = make_input(
-            hint='https://t.me/c/1234567890/123',
-            multiline=False,
-        )
+        self.link_input = make_input(hint='https://t.me/c/1234567890/123')
+        self.link_input.bind(text=self._on_link_changed)
         root.add_widget(self.link_input)
 
-        self.info_label = make_label('', font_size=dp(14), color=HINT_COLOR)
-        root.add_widget(self.info_label)
+        self.scan_btn = make_button('Scan', on_press=self.on_scan)
+        root.add_widget(self.scan_btn)
 
-        self.progress = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(20))
+        # Scan results: "N files found" + Select all, then a checkbox list
+        header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(40))
+        self.results_label = make_label('', font_size=dp(14), color=HINT_COLOR)
+        header.add_widget(self.results_label)
+        self.select_all_btn = Button(
+            text='Select all', size_hint=(None, None), size=(dp(120), dp(36)),
+            font_size=dp(14), background_color=CARD_COLOR, color=TEXT_COLOR,
+            opacity=0, disabled=True,
+        )
+        self.select_all_btn.bind(on_press=self.on_select_all)
+        header.add_widget(self.select_all_btn)
+        root.add_widget(header)
+
+        results_scroll = ScrollView(size_hint_y=0.6)
+        self.results_list = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(2))
+        self.results_list.bind(minimum_height=self.results_list.setter('height'))
+        results_scroll.add_widget(self.results_list)
+        root.add_widget(results_scroll)
+
+        self.progress = ProgressBar(max=100, value=0, size_hint_y=None, height=dp(16))
         root.add_widget(self.progress)
 
-        self.progress_label = make_label('', font_size=dp(13), color=HINT_COLOR, height=dp(30))
+        self.progress_label = make_label('', font_size=dp(13), color=HINT_COLOR, height=dp(26))
         root.add_widget(self.progress_label)
 
         self.download_btn = make_button('Download', on_press=self.on_download)
         root.add_widget(self.download_btn)
 
-        self.status_label = make_label('', font_size=dp(14))
+        self.status_label = make_label('', font_size=dp(14), height=dp(34))
         root.add_widget(self.status_label)
 
         # Downloaded files list
         root.add_widget(make_label(
-            'Downloaded Videos:', font_size=dp(16), bold=True, height=dp(35),
+            'Downloaded files:', font_size=dp(15), bold=True, height=dp(30),
         ))
 
-        scroll = ScrollView(size_hint_y=1)
+        scroll = ScrollView(size_hint_y=0.4)
         self.files_list = BoxLayout(
             orientation='vertical', size_hint_y=None, spacing=dp(4),
         )
@@ -458,72 +498,263 @@ class MainScreen(Screen):
 
         self.add_widget(root)
 
+        self.scan_chat = None
+        self.scan_rows = []   # [(item dict, CheckBox)]
+        self._busy = False
+
     def on_enter(self, *args):
         self.refresh_files_list()
+        if not self._busy:
+            self.resume_job_watch()
 
     def set_link(self, link):
         self.link_input.text = link
 
-    def on_download(self, *args):
+    # ---- helpers ---------------------------------------------------------
+
+    def _show_status(self, text, color=HINT_COLOR):
+        self.status_label.color = color
+        self.status_label.text = text
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        self.scan_btn.disabled = busy
+        self.download_btn.disabled = busy
+        self.select_all_btn.disabled = busy or not self.scan_rows
+        for _, cb in self.scan_rows:
+            cb.disabled = busy
+
+    def _on_link_changed(self, *args):
+        # Results belong to the link they were scanned from.
+        if self.scan_rows or self.scan_chat is not None:
+            self._clear_scan()
+
+    def _clear_scan(self):
+        self.scan_chat = None
+        self.scan_rows = []
+        self.results_list.clear_widgets()
+        self.results_label.text = ''
+        self.select_all_btn.opacity = 0
+        self.select_all_btn.disabled = True
+        self._update_download_label()
+
+    def _selected_items(self):
+        return [item for item, cb in self.scan_rows if cb.active]
+
+    def _update_download_label(self, *args):
+        if self.scan_rows:
+            count = len(self._selected_items())
+            self.download_btn.text = f'Download selected ({count})'
+            all_on = count == len(self.scan_rows)
+            self.select_all_btn.text = 'Select none' if all_on else 'Select all'
+        else:
+            self.download_btn.text = 'Download'
+
+    def _check_link(self):
         link = self.link_input.text.strip()
         if not link:
-            self.status_label.color = ERROR_COLOR
-            self.status_label.text = 'Please paste a Telegram link'
-            return
-
+            self._show_status('Please paste a Telegram link', ERROR_COLOR)
+            return None
         if not TelegramDownloader.parse_link(link)[0]:
-            self.status_label.color = ERROR_COLOR
-            self.status_label.text = 'Invalid link format. Use https://t.me/...'
-            return
+            self._show_status('Invalid link format. Use https://t.me/...', ERROR_COLOR)
+            return None
+        return link
 
-        self.download_btn.disabled = True
-        self.progress.value = 0
-        self.status_label.color = HINT_COLOR
-        self.status_label.text = 'Starting download...'
-        self.progress_label.text = ''
+    # ---- scan ------------------------------------------------------------
+
+    def on_scan(self, *args):
+        link = self._check_link()
+        if not link or self._busy:
+            return
+        self._clear_scan()
+        self._set_busy(True)
+        is_group = TelegramDownloader.parse_link(link)[1] is None
+        self._show_status(
+            'Scanning the latest messages in the group...' if is_group else 'Scanning...')
+
+        async def do_scan():
+            return await downloader.scan(link)
+
+        def on_success(result):
+            chat, items, is_group_scan = result
+            self.scan_chat = chat
+            self._show_status('')
+            for item in items:
+                self._add_result_row(item, checked=not is_group_scan)
+            if items:
+                where = 'in the latest messages' if is_group_scan else 'in this post'
+                self.results_label.text = f'{len(items)} file(s) found {where}'
+                self.select_all_btn.opacity = 1
+            else:
+                self.results_label.text = 'No videos or files found'
+            self._set_busy(False)
+            self._update_download_label()
+
+        def on_error(e):
+            self._set_busy(False)
+            self._show_status(f'Error: {e}', ERROR_COLOR)
+
+        async_bridge.run(do_scan(), on_success, on_error)
+
+    def _add_result_row(self, item, checked):
+        row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(44))
+        cb = CheckBox(active=checked, size_hint_x=None, width=dp(44))
+        cb.bind(active=self._update_download_label)
+        row.add_widget(cb)
+
+        size_mb = item['size'] / (1024 * 1024)
+        icon = 'Video' if item['is_video'] else 'File'
+        lbl = make_label(
+            f"{item['filename']}\n[size={int(dp(11))}]{icon} - {size_mb:.1f} MB[/size]",
+            font_size=dp(14), height=dp(44), markup=True, shorten=True,
+            shorten_from='center',
+        )
+        # Tapping the name toggles the checkbox too (easier than the small box).
+        lbl.bind(on_touch_down=lambda w, touch, cb=cb: (
+            w.collide_point(*touch.pos) and not cb.disabled
+            and setattr(cb, 'active', not cb.active)))
+        row.add_widget(lbl)
+
+        self.results_list.add_widget(row)
+        self.scan_rows.append((item, cb))
+
+    def on_select_all(self, *args):
+        target = len(self._selected_items()) != len(self.scan_rows)
+        for _, cb in self.scan_rows:
+            cb.active = target
+        self._update_download_label()
+
+    # ---- download --------------------------------------------------------
+
+    def on_download(self, *args):
+        if self._busy:
+            return
+        if self.scan_rows:
+            selected = self._selected_items()
+            if not selected:
+                self._show_status('Tick at least one file to download', ERROR_COLOR)
+                return
+            job_args = {'chat': self.scan_chat, 'msg_ids': [item['id'] for item in selected]}
+        else:
+            # No scan: download everything the link points to (used by Share).
+            link = self._check_link()
+            if not link:
+                return
+            if TelegramDownloader.parse_link(link)[1] is None:
+                self._show_status('Group link: tap Scan and tick the files first', ERROR_COLOR)
+                return
+            job_args = {'link': link}
 
         try:
             download_dir = get_download_path()
         except Exception as e:
-            self.download_btn.disabled = False
-            self.status_label.color = ERROR_COLOR
-            self.status_label.text = f'Error: {e}'
+            self._show_status(f'Error: {e}', ERROR_COLOR)
             return
 
-        def progress_cb(index, count, received, total):
-            if total and total > 0:
-                pct = received / total * 100
-                mb_done = received / (1024 * 1024)
-                mb_total = total / (1024 * 1024)
-                prefix = f'File {index} of {count}:  ' if count > 1 else ''
-                text = f'{prefix}{mb_done:.1f} / {mb_total:.1f} MB'
-                Clock.schedule_once(lambda dt: self._update_progress(pct, text), 0)
+        self._set_busy(True)
+        self.progress.value = 0
+        self.progress_label.text = ''
+        self._show_status('Starting download...')
+
+        if platform == 'android':
+            self._start_background_download(job_args, download_dir)
+        else:
+            self._download_in_app(job_args, download_dir)
+
+    def _show_progress(self, index, count, received, total):
+        if total and total > 0:
+            pct = received / total * 100
+            prefix = f'File {index} of {count}:  ' if count > 1 else ''
+            self._update_progress(
+                pct, f'{prefix}{received / 1048576:.1f} / {total / 1048576:.1f} MB')
+
+    def _download_finished(self, saved_names):
+        self._set_busy(False)
+        self.progress.value = 100
+        self.progress_label.text = 'Complete!'
+        if len(saved_names) == 1:
+            self._show_status(f'Saved: {saved_names[0]}', SUCCESS_COLOR)
+        else:
+            self._show_status(f'Saved {len(saved_names)} files', SUCCESS_COLOR)
+        self.refresh_files_list()
+
+    def _download_failed(self, error):
+        self._set_busy(False)
+        self.progress.value = 0
+        self.progress_label.text = ''
+        self._show_status(f'Error: {error}', ERROR_COLOR)
+
+    # Desktop: no background service, download in this process.
+    def _download_in_app(self, job_args, download_dir):
+        def progress_cb(*a):
+            Clock.schedule_once(lambda dt: self._show_progress(*a), 0)
 
         async def do_download():
-            return await downloader.download_video(link, download_dir, progress_cb)
+            if 'link' in job_args:
+                return await downloader.download_video(job_args['link'], download_dir, progress_cb)
+            return await downloader.download_selected(
+                job_args['chat'], job_args['msg_ids'], download_dir, progress_cb)
 
-        def on_success(results):
-            for filepath, _ in results:
-                scan_media_file(filepath)
-            self.download_btn.disabled = False
-            self.progress.value = 100
-            self.progress_label.text = 'Complete!'
-            self.status_label.color = SUCCESS_COLOR
-            if len(results) == 1:
-                self.status_label.text = f'Saved: {results[0][1]}'
-            else:
-                self.status_label.text = f'Saved {len(results)} files'
-            self.link_input.text = ''
-            self.refresh_files_list()
+        async_bridge.run(
+            do_download(),
+            lambda results: self._download_finished([name for _, name in results]),
+            self._download_failed)
 
-        def on_error(e):
-            self.download_btn.disabled = False
-            self.progress.value = 0
-            self.progress_label.text = ''
-            self.status_label.color = ERROR_COLOR
-            self.status_label.text = f'Error: {e}'
+    # Android: hand the job to the foreground service so it survives the app
+    # being backgrounded, frozen or the screen being locked.
+    def _start_background_download(self, job_args, download_dir):
+        request_notification_permission()
 
-        async_bridge.run(do_download(), on_success, on_error)
+        async def prepare():
+            job = await downloader.prepare_job(**job_args)
+            job.update(
+                job_id=str(time.time()),
+                api_id=downloader.api_id,
+                api_hash=downloader.api_hash,
+                session=downloader.export_session(),
+                output_dir=download_dir,
+            )
+            return job
+
+        def on_prepared(job):
+            # Clear any status left by an earlier job before the service starts.
+            try:
+                os.remove(STATUS_FILE)
+            except OSError:
+                pass
+            write_json(JOB_FILE, job)
+            start_download_service()
+            self._watch_job(job['job_id'])
+
+        async_bridge.run(prepare(), on_prepared, self._download_failed)
+
+    def _watch_job(self, job_id):
+        self._watched_job = job_id
+        self._show_status('Downloading in background - you can leave the app')
+        Clock.unschedule(self._poll_status)
+        Clock.schedule_interval(self._poll_status, 0.5)
+
+    def _poll_status(self, dt):
+        status = read_json(STATUS_FILE)
+        if not status or status.get('job_id') != getattr(self, '_watched_job', None):
+            return  # service not started yet
+        if status['state'] == 'running':
+            self._show_progress(status['index'], status['count'],
+                                status['received'], status['total'])
+            return
+        Clock.unschedule(self._poll_status)
+        self._watched_job = None
+        if status['state'] == 'done':
+            self._download_finished(status['saved'])
+        else:
+            self._download_failed(status['error'])
+
+    def resume_job_watch(self):
+        """After the app restarts, pick up a download still running in the service."""
+        status = read_json(STATUS_FILE)
+        if status and status.get('state') == 'running':
+            self._set_busy(True)
+            self._watch_job(status['job_id'])
 
     def _update_progress(self, pct, text):
         self.progress.value = pct

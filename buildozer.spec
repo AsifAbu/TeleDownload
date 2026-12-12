@@ -9,12 +9,15 @@ version = 1.0.0
 
 requirements = python3,kivy,telethon,pyaes,rsa,pyasn1,pyjnius
 
-android.permissions = INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE,ACCESS_NETWORK_STATE
+android.permissions = INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE,ACCESS_NETWORK_STATE,FOREGROUND_SERVICE,FOREGROUND_SERVICE_DATA_SYNC,WAKE_LOCK,POST_NOTIFICATIONS
 android.api = 33
 android.minapi = 24
 android.ndk_api = 24
 android.build_tools_version = 34.0.0
 android.archs = arm64-v8a
+
+# Background downloads keep running when the app is left or the phone is locked
+services = Downloader:download_service.py:foreground
 
 android.intent_filters = intent_filter.xml
 

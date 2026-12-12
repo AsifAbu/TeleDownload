@@ -1,0 +1,107 @@
+"""Android foreground service that runs downloads.
+
+The app process is frozen by Android soon after the user switches apps or
+locks the screen, which stalls any download running there. This service runs
+in its own process with a foreground notification and a partial wake lock, so
+Android keeps it (and its network) alive until the download finishes.
+
+The app writes a job file and starts the service; the service writes progress
+to a status file that the app polls. See main.py: start_background_download.
+"""
+
+import asyncio
+import json
+import os
+import time
+import traceback
+
+from telethon.sessions import StringSession
+
+from downloader import TelegramDownloader
+from service_files import JOB_FILE, STATUS_FILE, write_json
+
+
+def _android_service():
+    from jnius import autoclass
+    return autoclass('org.kivy.android.PythonService').mService
+
+
+def _acquire_wake_lock(service):
+    """Keep the CPU running while the screen is off."""
+    from jnius import autoclass
+    Context = autoclass('android.content.Context')
+    PowerManager = autoclass('android.os.PowerManager')
+    pm = service.getSystemService(Context.POWER_SERVICE)
+    lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, 'tgvideodownloader:download')
+    lock.acquire()
+    return lock
+
+
+def _media_scan(service, path):
+    try:
+        from jnius import autoclass
+        scanner = autoclass('android.media.MediaScannerConnection')
+        scanner.scanFile(service, [path], None, None)
+    except Exception:
+        pass
+
+
+class StatusWriter:
+    """Progress for the app's UI, written at most every 0.5 s."""
+
+    def __init__(self, job_id):
+        self.status = {'job_id': job_id, 'state': 'running', 'index': 0, 'count': 0,
+                       'received': 0, 'total': 0, 'saved': [], 'error': ''}
+        self._last = 0
+        self.flush()
+
+    def progress(self, index, count, received, total):
+        self.status.update(index=index, count=count, received=received, total=total)
+        now = time.monotonic()
+        if now - self._last >= 0.5:
+            self._last = now
+            self.flush()
+
+    def flush(self):
+        write_json(STATUS_FILE, self.status)
+
+
+async def run_job(job, status):
+    client = TelegramDownloader(job['api_id'], job['api_hash'],
+                                StringSession(job['session']))
+    try:
+        if not await client.is_authorized():
+            raise ValueError('Not logged in. Open the app and log in again.')
+        peer = TelegramDownloader.peer_from_dict(job['peer'])
+        return await client.download_selected(
+            peer, job['msg_ids'], job['output_dir'], status.progress)
+    finally:
+        await client.disconnect()
+
+
+def main():
+    service = _android_service()
+    service.setAutoRestartService(False)  # don't rerun a finished job
+    wake_lock = None
+    with open(JOB_FILE) as f:
+        job = json.load(f)
+    os.remove(JOB_FILE)  # holds the session string; don't leave it lying around
+    status = StatusWriter(job['job_id'])
+    try:
+        wake_lock = _acquire_wake_lock(service)
+        results = asyncio.run(run_job(job, status))
+        for path, _ in results:
+            _media_scan(service, path)
+        status.status.update(state='done', saved=[name for _, name in results])
+    except Exception as exc:
+        traceback.print_exc()
+        status.status.update(state='error', error=str(exc) or type(exc).__name__)
+    finally:
+        status.flush()
+        if wake_lock is not None:
+            wake_lock.release()
+        service.stopSelf()
+
+
+if __name__ == '__main__':
+    main()
