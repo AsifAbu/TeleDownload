@@ -8,10 +8,12 @@ import os
 import json
 import asyncio
 import threading
+import traceback
 from functools import partial
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.logger import Logger
 from kivy.utils import platform
 from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.uix.boxlayout import BoxLayout
@@ -126,14 +128,28 @@ class AsyncBridge:
     def run(self, coro, on_success=None, on_error=None):
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
 
+        def _safe(callback, value):
+            # Runs on Kivy's main thread. A bug in a UI callback must not kill the app.
+            def _call(dt):
+                try:
+                    callback(value)
+                except Exception:
+                    Logger.error('App: UI callback failed\n' + traceback.format_exc())
+            Clock.schedule_once(_call, 0)
+
         def _done(f):
             try:
                 result = f.result()
-                if on_success:
-                    Clock.schedule_once(lambda dt: on_success(result), 0)
-            except Exception as e:
+            except Exception as exc:
+                # Bind exc now: Python deletes the `except` name when the block ends,
+                # so a lambda that reads it later raises NameError and crashes the app.
+                Logger.error('App: async task failed\n' + ''.join(
+                    traceback.format_exception(type(exc), exc, exc.__traceback__)))
                 if on_error:
-                    Clock.schedule_once(lambda dt: on_error(e), 0)
+                    _safe(on_error, exc)
+                return
+            if on_success:
+                _safe(on_success, result)
 
         future.add_done_callback(_done)
         return future
@@ -142,6 +158,26 @@ class AsyncBridge:
 # Shared state
 async_bridge = AsyncBridge()
 downloader = None
+
+
+def get_downloader(api_id, api_hash):
+    """Return the one shared Telegram client.
+
+    Two TelegramClient objects on the same session file fight over it
+    (Telegram answers with AuthRestartError), so reuse the existing one when
+    the credentials match and close it first when they change.
+    """
+    global downloader
+    if downloader is not None:
+        if (downloader.api_id, downloader.api_hash) == (int(api_id), str(api_hash)):
+            return downloader
+        old = downloader
+        async_bridge.run(old.disconnect())
+    session_path = os.path.join(get_storage_path(), 'telegram_session')
+    downloader = TelegramDownloader(api_id, api_hash, session_path)
+    return downloader
+
+
 config_path = os.path.join(get_storage_path(), 'config.json')
 
 
@@ -276,15 +312,13 @@ class SetupScreen(Screen):
 
         save_config({'api_id': api_id, 'api_hash': api_hash, 'phone': phone})
 
-        global downloader
-        session_path = os.path.join(get_storage_path(), 'telegram_session')
-        downloader = TelegramDownloader(api_id, api_hash, session_path)
+        client = get_downloader(api_id, api_hash)
 
         async def do_connect():
-            authorized = await downloader.connect()
+            authorized = await client.is_authorized()
             if authorized:
                 return 'authorized'
-            await downloader.send_code(phone)
+            await client.send_code(phone)
             return 'code_sent'
 
         def on_success(result):
@@ -554,13 +588,13 @@ class TelegramDownloaderApp(App):
         if cfg.get('api_id') and cfg.get('api_hash'):
             session_path = os.path.join(get_storage_path(), 'telegram_session')
             if os.path.exists(session_path + '.session'):
-                global downloader
-                downloader = TelegramDownloader(cfg['api_id'], cfg['api_hash'], session_path)
+                client = get_downloader(cfg['api_id'], cfg['api_hash'])
 
                 async def try_auth():
-                    return await downloader.is_authorized()
+                    return await client.is_authorized()
 
                 def on_auth(authorized):
+                    Logger.info(f'App: saved session authorized={authorized}')
                     if authorized:
                         sm.current = 'main'
                         if self._pending_link:
@@ -568,7 +602,11 @@ class TelegramDownloaderApp(App):
                             main.set_link(self._pending_link)
                             self._pending_link = None
 
-                async_bridge.run(try_auth(), on_success=on_auth)
+                def on_auth_error(e):
+                    # Stay on the setup screen; the user can tap Connect to log in again.
+                    sm.get_screen('setup').status_label.text = f'Auto-login failed: {e}'
+
+                async_bridge.run(try_auth(), on_success=on_auth, on_error=on_auth_error)
 
         # Android share intent handling
         if platform == 'android':
