@@ -20,17 +20,26 @@ class TelegramDownloader:
         return await self.client.is_user_authorized()
 
     async def send_code(self, phone):
+        self._code_accepted = False  # a new code starts the sign-in over
         result = await self.client.send_code_request(phone)
         return result.phone_code_hash
 
     async def sign_in(self, phone, code, phone_code_hash=None, password=None):
-        try:
-            await self.client.sign_in(phone, code, phone_code_hash=phone_code_hash)
-        except SessionPasswordNeededError:
-            if password:
-                await self.client.sign_in(password=password)
-            else:
-                raise
+        # Once Telegram accepts the code and asks for the 2FA password, the code
+        # step is done: a retry must send only the password, not the code again.
+        if not getattr(self, '_code_accepted', False):
+            try:
+                await self.client.sign_in(phone, code, phone_code_hash=phone_code_hash)
+                return
+            except SessionPasswordNeededError:
+                self._code_accepted = True
+                if not password:
+                    raise ValueError(
+                        'Code accepted. Your account has two-step verification: '
+                        'enter your 2FA password and tap Verify again.')
+        if not password:
+            raise ValueError('Enter your 2FA password and tap Verify again.')
+        await self.client.sign_in(password=password)
 
     async def is_authorized(self):
         if not self._connected:
