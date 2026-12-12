@@ -736,7 +736,15 @@ class MainScreen(Screen):
         Clock.unschedule(self._poll_status)
         self._watched_job = None
         status = read_json(STATUS_FILE) or {}
-        write_json(STATUS_FILE, dict(status, job_id=job_id, state='cancelled'))
+        # The service was killed mid-file: delete the half-written file.
+        partial = status.get('current_path')
+        if partial:
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
+        write_json(STATUS_FILE, dict(status, job_id=job_id, state='cancelled',
+                                     current_path=None))
         self._download_cancelled(status.get('saved', []))
 
     def _download_cancelled(self, saved_names):

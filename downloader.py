@@ -209,12 +209,14 @@ class TelegramDownloader:
         return path, filename
 
     async def _download_messages(self, messages, output_dir, progress_callback=None,
-                                 should_cancel=None):
+                                 should_cancel=None, on_current_file=None):
         """Download messages one by one.
 
         `should_cancel()` is checked before each file and on every progress
         update; when it returns True the current file is stopped and deleted
         and DownloadCancelled is raised, carrying the files already finished.
+        `on_current_file(path)` is told which file is being written (None when
+        it is complete), so a force-stopped process's partial file can be found.
         """
         os.makedirs(output_dir, exist_ok=True)
         results = []
@@ -231,6 +233,8 @@ class TelegramDownloader:
                 if progress_callback:
                     progress_callback(index, len(messages), received, total)
 
+            if on_current_file:
+                on_current_file(filepath)
             try:
                 await self.client.download_media(msg, file=filepath, progress_callback=_progress)
             except BaseException:
@@ -240,18 +244,20 @@ class TelegramDownloader:
                 except OSError:
                     pass
                 raise
+            if on_current_file:
+                on_current_file(None)
             results.append((filepath, filename))
         return results
 
     async def download_selected(self, chat, msg_ids, output_dir, progress_callback=None,
-                                should_cancel=None):
+                                should_cancel=None, on_current_file=None):
         """Download the scanned files the user ticked, in the order given."""
         messages = await self.client.get_messages(chat, ids=list(msg_ids))
         messages = [m for m in messages if m and m.media]
         if not messages:
             raise ValueError("The selected messages no longer exist")
         return await self._download_messages(
-            messages, output_dir, progress_callback, should_cancel)
+            messages, output_dir, progress_callback, should_cancel, on_current_file)
 
     async def prepare_job(self, link=None, chat=None, msg_ids=None):
         """Resolve a download into plain JSON data for the background service.

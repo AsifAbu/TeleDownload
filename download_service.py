@@ -51,7 +51,8 @@ class StatusWriter:
 
     def __init__(self, job_id):
         self.status = {'job_id': job_id, 'state': 'running', 'index': 0, 'count': 0,
-                       'received': 0, 'total': 0, 'saved': [], 'error': ''}
+                       'received': 0, 'total': 0, 'saved': [], 'error': '',
+                       'current_path': None}
         self._last = 0
         self.flush()
 
@@ -61,6 +62,12 @@ class StatusWriter:
         if now - self._last >= 0.5:
             self._last = now
             self.flush()
+
+    def current_file(self, path):
+        # Written immediately: if the app has to force-stop this process, it
+        # reads this to delete the half-written file.
+        self.status['current_path'] = path
+        self.flush()
 
     def flush(self):
         write_json(STATUS_FILE, self.status)
@@ -92,7 +99,8 @@ async def run_job(job, status):
         peer = TelegramDownloader.peer_from_dict(job['peer'])
         return await client.download_selected(
             peer, job['msg_ids'], job['output_dir'], status.progress,
-            should_cancel=CancelCheck(job['job_id']))
+            should_cancel=CancelCheck(job['job_id']),
+            on_current_file=status.current_file)
     finally:
         await client.disconnect()
 
