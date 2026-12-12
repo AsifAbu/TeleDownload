@@ -3,12 +3,15 @@
 import asyncio
 import os
 import re
+
+import fast_crypto  # noqa: F401  (must load before telethon: fast decryption)
 from telethon import TelegramClient, utils
 from telethon.errors import SessionPasswordNeededError
 
 
-# Downloads are fetched in chunks of this size; resume offsets align to it.
-RESUME_CHUNK = 512 * 1024
+# Downloads are fetched in chunks of this size (Telegram's maximum, so the
+# fewest round trips); resume offsets align to it.
+RESUME_CHUNK = 1024 * 1024
 
 
 class TelegramDownloader:
@@ -59,15 +62,16 @@ class TelegramDownloader:
 
     @staticmethod
     def parse_link(link):
-        link = link.strip()
-
         """Return (chat, msg_id). msg_id is None for a link to a whole group.
 
         Accepts t.me/c/CHAT/MSG, t.me/c/CHAT/TOPIC/MSG (forum topics),
         t.me/USERNAME/MSG, and group links without a message: t.me/c/CHAT,
-        t.me/USERNAME.
+        t.me/USERNAME. The https:// is optional; telegram.me works too.
+        Returns (None, None) for anything else.
         """
-        link = link.strip()
+        link = (link or '').strip()
+        link = re.sub(r'^(?:https?://)?(?:www\.)?(?:t|telegram)\.me/', 'https://t.me/', link,
+                      flags=re.IGNORECASE)
 
         # Private group/channel, optionally inside a forum topic
         m = re.match(r'https?://t\.me/c/(\d+)(?:/(?:\d+/)?(\d+))?/?(?:[?#].*)?$', link)
@@ -127,15 +131,29 @@ class TelegramDownloader:
         return sorted(album, key=lambda m: m.id) or [message]
 
     @staticmethod
+    def safe_filename(name, fallback):
+        """Make a Telegram-supplied name safe to save on Android.
+
+        Path separators would write outside the download folder, and Android's
+        shared storage rejects characters like : * ? " < > |.
+        """
+        name = re.sub(r'[\x00-\x1f/\\:*?"<>|]', '_', name or '').strip().strip('.')
+        if not name:
+            return fallback
+        stem, ext = os.path.splitext(name)
+        return stem[:150] + ext[:16]  # stay well under the 255-byte name limit
+
+    @staticmethod
     def _filename_for(message):
-        doc = getattr(message.media, 'document', None)
-        if doc is not None:
-            for attr in doc.attributes:
-                if getattr(attr, 'file_name', None):
-                    return attr.file_name
         ext = utils.get_extension(message.media) or '.bin'
         kind = 'video' if ext in ('.mp4', '.mkv', '.mov', '.webm') else 'file'
-        return f"{kind}_{message.id}{ext}"
+        fallback = f"{kind}_{message.id}{ext}"
+        doc = getattr(message.media, 'document', None)
+        if doc is not None:
+            for attr in getattr(doc, 'attributes', None) or []:
+                if getattr(attr, 'file_name', None):
+                    return TelegramDownloader.safe_filename(attr.file_name, fallback)
+        return fallback
 
     @staticmethod
     def _is_downloadable_file(message):
@@ -165,12 +183,15 @@ class TelegramDownloader:
         message = await self.client.get_messages(chat, ids=msg_id)
         if not message:
             raise ValueError("Message not found. Are you a member of this group?")
-        if not message.media:
-            raise ValueError("This message has no media attached")
 
         # Always take the whole album. Telegram's "Copy Link" on an album item
         # often adds "?single", but the user wants every file in the post.
-        return chat, await self._album_messages(chat, message)
+        # Keep only real files: a link preview or poll counts as "media" too.
+        messages = [m for m in await self._album_messages(chat, message)
+                    if m.file is not None]
+        if not messages:
+            raise ValueError("This message has no file to download")
+        return chat, messages
 
     async def scan(self, link, group_limit=500):
         """List the files behind a link without downloading them.
@@ -205,7 +226,7 @@ class TelegramDownloader:
             chat, messages = await self._link_messages(link)
         else:
             messages = await self.client.get_messages(chat, ids=list(msg_ids))
-            messages = [m for m in messages if m and m.media]
+            messages = [m for m in messages if m and m.file is not None]
             if not messages:
                 raise ValueError("The selected messages no longer exist")
         peer = self.peer_to_dict(await self.client.get_input_entity(chat))
@@ -247,7 +268,7 @@ class TelegramDownloader:
         """
         # Re-fetch the message: file references expire, e.g. after a long pause.
         message = await self.client.get_messages(chat, ids=msg_id)
-        if not message or not message.media:
+        if not message or message.file is None:
             raise ValueError("Message no longer exists")
         os.makedirs(os.path.dirname(filepath) or '.', exist_ok=True)
 
@@ -262,6 +283,8 @@ class TelegramDownloader:
         offset = os.path.getsize(filepath) if exists else 0
         if size and offset == size:
             return True
+        if size and offset > size:
+            offset = 0  # not a partial of this file: start over
         # Telegram only serves chunks at offsets aligned to the request size.
         offset -= offset % RESUME_CHUNK
         with open(filepath, 'r+b' if exists else 'wb') as f:

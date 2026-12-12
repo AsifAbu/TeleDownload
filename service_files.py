@@ -56,5 +56,12 @@ def pending_command_age():
         return None
     if not names:
         return None
-    oldest_ns = min(int(n.split('_', 1)[0]) for n in names)
-    return (time.time_ns() - oldest_ns) / 1e9
+    stamps = []
+    for name in names:
+        try:
+            stamps.append(int(name.split('_', 1)[0]))
+        except ValueError:
+            continue  # not one of ours
+    if not stamps:
+        return None
+    return (time.time_ns() - min(stamps)) / 1e9

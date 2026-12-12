@@ -5,9 +5,11 @@ package.name = tgvideodownloader
 package.domain = org.tgdownloader
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,xml
+# Unit tests and build output are not part of the app
+source.exclude_dirs = tests,bin,.github
 version = 1.0.0
 
-requirements = python3,kivy,telethon,pyaes,rsa,pyasn1,pyjnius
+requirements = python3,kivy,telethon==1.46.0,pyaes,rsa,pyasn1,pyjnius
 
 android.permissions = INTERNET,WRITE_EXTERNAL_STORAGE,READ_EXTERNAL_STORAGE,ACCESS_NETWORK_STATE,FOREGROUND_SERVICE,FOREGROUND_SERVICE_DATA_SYNC,WAKE_LOCK,POST_NOTIFICATIONS
 android.api = 33

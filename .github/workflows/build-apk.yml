@@ -17,6 +17,13 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Unit tests
+        env:
+          SKIP_UI_TESTS: '1'   # Kivy screen tests need a display; run them locally
+        run: |
+          pip install telethon==1.46.0 pyaes rsa pyasn1 pytest
+          python -m pytest tests -q
+
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'

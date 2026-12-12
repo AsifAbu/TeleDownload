@@ -10,6 +10,7 @@ stops itself once nothing is left to download (see download_queue.py).
 import asyncio
 import traceback
 
+import fast_crypto  # noqa: F401  (must load before telethon: fast decryption)
 from download_queue import DownloadManager
 
 

@@ -14,6 +14,7 @@ import os
 import time
 import traceback
 
+import fast_crypto  # noqa: F401  (must load before telethon: fast decryption)
 from telethon.sessions import StringSession
 
 from downloader import TelegramDownloader
@@ -47,10 +48,12 @@ class DownloadManager:
         return next((i for i in self.items if i['id'] == item_id), None)
 
     def save(self, force=False):
+        """Write the queue. The run loop calls this every iteration, so the
+        file's 'updated' time doubles as a heartbeat the app can watch."""
         now = time.monotonic()
         if force or now - self._last_save >= 0.5:
             self._last_save = now
-            write_json(STATE_FILE, {'items': self.items})
+            write_json(STATE_FILE, {'items': self.items, 'updated': time.time()})
 
     def _reserve_path(self, output_dir, filename, msg_id):
         """A path no file on disk and no other queued item is using."""
@@ -185,12 +188,17 @@ class DownloadManager:
 
     async def run(self, keep_alive=False):
         """Process commands and downloads; return once idle (unless keep_alive)."""
+        print(f'DownloadManager: AES backend = {fast_crypto.backend()}')
         self.save(force=True)
         idle_since = None
         try:
             while True:
                 for command in self._read_commands():
-                    self.apply(command)
+                    try:
+                        self.apply(command)
+                    except Exception:
+                        # A bad command must not take the whole service down.
+                        traceback.print_exc()
                 self._start_workers()
                 self.save()
                 if self._busy() or keep_alive:

@@ -4,6 +4,8 @@ Download videos from Telegram groups (even restricted ones) using your own accou
 Supports pasting links or receiving them via Android share intent.
 """
 
+import fast_crypto  # noqa: F401  (must load before telethon: fast decryption)
+
 import os
 import json
 import asyncio
@@ -15,7 +17,7 @@ from functools import partial
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.logger import Logger
-from kivy.utils import platform
+from kivy.utils import escape_markup, platform
 from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
@@ -112,14 +114,21 @@ def start_download_engine():
 
     Android: start the foreground service (a no-op if it is already running).
     Desktop: run the same engine in a background thread.
+    Returns False if it could not be started (the reason is logged).
     """
     global _desktop_engine
     if platform == 'android':
-        from jnius import autoclass
-        activity = autoclass('org.kivy.android.PythonActivity').mActivity
-        service = autoclass('org.tgdownloader.tgvideodownloader.ServiceDownloader')
-        service.start(activity, '')
-        return
+        try:
+            from jnius import autoclass
+            activity = autoclass('org.kivy.android.PythonActivity').mActivity
+            service = autoclass('org.tgdownloader.tgvideodownloader.ServiceDownloader')
+            service.start(activity, '')
+            return True
+        except Exception:
+            # e.g. Android 12+ refuses to start a foreground service while the
+            # app is in the background. The queue is saved; we retry later.
+            Logger.error('App: could not start download service\n' + traceback.format_exc())
+            return False
     if _desktop_engine is None or not _desktop_engine.is_alive():
         from download_queue import DownloadManager
 
@@ -128,13 +137,20 @@ def start_download_engine():
 
         _desktop_engine = threading.Thread(target=_run, daemon=True)
         _desktop_engine.start()
+    return True
+
+
+_notification_permission_asked = False
 
 
 def request_notification_permission():
     """Android 13+ hides the 'Downloading' notification unless allowed.
-    The download runs either way; this only makes it visible."""
-    if platform != 'android':
+    The download runs either way; this only makes it visible. Asked once per
+    run so a 'Deny' doesn't bring the dialog back on every download."""
+    global _notification_permission_asked
+    if platform != 'android' or _notification_permission_asked:
         return
+    _notification_permission_asked = True
     try:
         from android.permissions import request_permissions
         request_permissions(['android.permission.POST_NOTIFICATIONS'])
@@ -211,16 +227,14 @@ config_path = os.path.join(get_storage_path(), 'config.json')
 
 
 def load_config():
-    if os.path.exists(config_path):
-        with open(config_path, 'r') as f:
-            return json.load(f)
-    return {}
+    """Saved login fields; {} if missing or unreadable (never crash startup)."""
+    data = read_json(config_path)
+    return data if isinstance(data, dict) else {}
 
 
 def save_config(data):
     os.makedirs(os.path.dirname(config_path) or '.', exist_ok=True)
-    with open(config_path, 'w') as f:
-        json.dump(data, f)
+    write_json(config_path, data)
 
 
 def make_label(text, **kwargs):
@@ -701,7 +715,8 @@ class MainScreen(Screen):
         size_mb = item['size'] / (1024 * 1024)
         kind = 'Video' if item['is_video'] else 'File'
         lbl = make_label(
-            f"{item['filename']}\n[size={int(dp(11))}]{kind} - {size_mb:.1f} MB[/size]",
+            f"{escape_markup(item['filename'])}\n"
+            f"[size={int(dp(11))}]{kind} - {size_mb:.1f} MB[/size]",
             font_size=dp(14), height=dp(44), markup=True, shorten=True,
             shorten_from='center',
         )
@@ -780,7 +795,9 @@ class MainScreen(Screen):
                                    'api_hash': downloader.api_hash,
                                    'session': downloader.export_session()})
         send_command(op, **data)
-        start_download_engine()
+        if not start_download_engine():
+            self._show_status('Could not start the download service; will retry',
+                              ERROR_COLOR)
         Clock.schedule_once(self._poll_queue, 0.4)
 
     def _poll_queue(self, dt):
@@ -789,7 +806,14 @@ class MainScreen(Screen):
         if age is not None and age > 2:
             start_download_engine()
 
-        items = (read_json(STATE_FILE) or {}).get('items', [])
+        state = read_json(STATE_FILE) or {}
+        items = state.get('items', [])
+        # Heartbeat: the engine rewrites the state file every ~0.5 s while it
+        # runs. Active files but a stale file means Android killed it: restart.
+        active = any(i.get('state') in ('queued', 'downloading') for i in items)
+        if active and time.time() - state.get('updated', 0) > 10:
+            start_download_engine()
+
         ids = [i['id'] for i in items]
         for item_id in list(self.queue_rows):
             if item_id not in ids:
@@ -822,6 +846,7 @@ class TelegramDownloaderApp(App):
     def build(self):
         Window.clearcolor = BG_COLOR
         self.title = 'TG Video Downloader'
+        Logger.info(f'App: AES backend = {fast_crypto.backend()}')
 
         sm = ScreenManager()
         sm.add_widget(SetupScreen(name='setup'))

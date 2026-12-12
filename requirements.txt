@@ -1,4 +1,6 @@
+# Desktop runs and tests (the APK's packages are listed in buildozer.spec)
 kivy>=2.2.0
-telethon>=1.34.0
+telethon==1.46.0
 pyaes
 rsa
+pyasn1
