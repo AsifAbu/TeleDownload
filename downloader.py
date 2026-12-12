@@ -3,7 +3,7 @@
 import asyncio
 import os
 import re
-from telethon import TelegramClient
+from telethon import TelegramClient, utils
 from telethon.errors import SessionPasswordNeededError
 
 
@@ -93,7 +93,38 @@ class TelegramDownloader:
             'caption': message.text or '',
         }
 
+    async def _album_messages(self, chat, message):
+        """All media messages in the same album as `message`, oldest first.
+
+        Telegram sends an album (a post with several files) as separate
+        messages sharing a grouped_id; a link points at only one of them.
+        An album holds at most 10 items, so the rest are within 9 ids.
+        """
+        if not message.grouped_id:
+            return [message]
+        ids = list(range(max(1, message.id - 9), message.id + 10))
+        nearby = await self.client.get_messages(chat, ids=ids)
+        album = [m for m in nearby
+                 if m and m.grouped_id == message.grouped_id and m.media]
+        return sorted(album, key=lambda m: m.id) or [message]
+
+    @staticmethod
+    def _filename_for(message):
+        doc = getattr(message.media, 'document', None)
+        if doc is not None:
+            for attr in doc.attributes:
+                if getattr(attr, 'file_name', None):
+                    return attr.file_name
+        ext = utils.get_extension(message.media) or '.bin'
+        kind = 'video' if ext in ('.mp4', '.mkv', '.mov', '.webm') else 'file'
+        return f"{kind}_{message.id}{ext}"
+
     async def download_video(self, link, output_dir, progress_callback=None):
+        """Download every file the link points to.
+
+        Returns a list of (filepath, filename). progress_callback is called as
+        (file_index, file_count, received_bytes, total_bytes).
+        """
         chat, msg_id = self.parse_link(link)
         if chat is None:
             raise ValueError("Invalid Telegram link format")
@@ -104,23 +135,24 @@ class TelegramDownloader:
         if not message.media:
             raise ValueError("This message has no media attached")
 
-        filename = f"video_{msg_id}.mp4"
-        if hasattr(message.media, 'document'):
-            for attr in message.media.document.attributes:
-                if hasattr(attr, 'file_name') and attr.file_name:
-                    filename = attr.file_name
-                    break
+        # Always take the whole album. Telegram's "Copy Link" on an album item
+        # often adds "?single", but the user wants every file in the post.
+        messages = await self._album_messages(chat, message)
 
         os.makedirs(output_dir, exist_ok=True)
-        filepath = os.path.join(output_dir, filename)
+        results = []
+        for index, msg in enumerate(messages, start=1):
+            filename = self._filename_for(msg)
+            filepath = os.path.join(output_dir, filename)
 
-        await self.client.download_media(
-            message,
-            file=filepath,
-            progress_callback=progress_callback
-        )
+            def _progress(received, total, index=index):
+                if progress_callback:
+                    progress_callback(index, len(messages), received, total)
 
-        return filepath, filename
+            await self.client.download_media(msg, file=filepath, progress_callback=_progress)
+            results.append((filepath, filename))
+
+        return results
 
     async def disconnect(self):
         if self._connected:

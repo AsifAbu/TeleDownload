@@ -490,26 +490,29 @@ class MainScreen(Screen):
             self.status_label.text = f'Error: {e}'
             return
 
-        def progress_cb(received, total):
+        def progress_cb(index, count, received, total):
             if total and total > 0:
                 pct = received / total * 100
                 mb_done = received / (1024 * 1024)
                 mb_total = total / (1024 * 1024)
-                Clock.schedule_once(lambda dt: self._update_progress(
-                    pct, f'{mb_done:.1f} / {mb_total:.1f} MB'
-                ), 0)
+                prefix = f'File {index} of {count}:  ' if count > 1 else ''
+                text = f'{prefix}{mb_done:.1f} / {mb_total:.1f} MB'
+                Clock.schedule_once(lambda dt: self._update_progress(pct, text), 0)
 
         async def do_download():
             return await downloader.download_video(link, download_dir, progress_cb)
 
-        def on_success(result):
-            filepath, filename = result
-            scan_media_file(filepath)
+        def on_success(results):
+            for filepath, _ in results:
+                scan_media_file(filepath)
             self.download_btn.disabled = False
             self.progress.value = 100
             self.progress_label.text = 'Complete!'
             self.status_label.color = SUCCESS_COLOR
-            self.status_label.text = f'Saved: {filename}'
+            if len(results) == 1:
+                self.status_label.text = f'Saved: {results[0][1]}'
+            else:
+                self.status_label.text = f'Saved {len(results)} files'
             self.link_input.text = ''
             self.refresh_files_list()
 
