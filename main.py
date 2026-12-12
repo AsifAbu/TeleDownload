@@ -43,14 +43,72 @@ def get_storage_path():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _android_app_external_dir():
+    """App-specific external dir (Android/data/<pkg>/files); never needs permission."""
+    from jnius import autoclass
+    activity = autoclass('org.kivy.android.PythonActivity').mActivity
+    return activity.getExternalFilesDir(None).getAbsolutePath()
+
+
+def _is_writable_dir(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, '.write_test')
+        with open(probe, 'w') as f:
+            f.write('ok')
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
+
+
+_download_path = None
+
+
 def get_download_path():
+    """Pick the first writable download folder.
+
+    Android 11+ blocks creating folders at the storage root, but lets apps write
+    their own files into the public Download/ folder without any permission.
+    """
+    global _download_path
+    if _download_path:
+        return _download_path
+
     if platform == 'android':
-        from android.storage import primary_external_storage_path
-        path = os.path.join(primary_external_storage_path(), 'TelegramDownloads')
+        candidates = []
+        try:
+            from android.storage import primary_external_storage_path
+            candidates.append(os.path.join(
+                primary_external_storage_path(), 'Download', 'TelegramDownloads'))
+        except Exception:
+            pass
+        try:
+            candidates.append(os.path.join(_android_app_external_dir(), 'TelegramDownloads'))
+        except Exception:
+            pass
+        candidates.append(os.path.join(get_storage_path(), 'TelegramDownloads'))
     else:
-        path = os.path.join(os.path.expanduser('~'), 'TelegramDownloads')
-    os.makedirs(path, exist_ok=True)
-    return path
+        candidates = [os.path.join(os.path.expanduser('~'), 'TelegramDownloads')]
+
+    for path in candidates:
+        if _is_writable_dir(path):
+            _download_path = path
+            return path
+    raise OSError('No writable download folder found')
+
+
+def scan_media_file(path):
+    """Tell Android about a new file so it shows up in Gallery / Files."""
+    if platform != 'android':
+        return
+    try:
+        from jnius import autoclass
+        activity = autoclass('org.kivy.android.PythonActivity').mActivity
+        scanner = autoclass('android.media.MediaScannerConnection')
+        scanner.scanFile(activity, [path], None, None)
+    except Exception:
+        pass
 
 
 class AsyncBridge:
@@ -390,7 +448,13 @@ class MainScreen(Screen):
         self.status_label.text = 'Starting download...'
         self.progress_label.text = ''
 
-        download_dir = get_download_path()
+        try:
+            download_dir = get_download_path()
+        except Exception as e:
+            self.download_btn.disabled = False
+            self.status_label.color = ERROR_COLOR
+            self.status_label.text = f'Error: {e}'
+            return
 
         def progress_cb(received, total):
             if total and total > 0:
@@ -406,6 +470,7 @@ class MainScreen(Screen):
 
         def on_success(result):
             filepath, filename = result
+            scan_media_file(filepath)
             self.download_btn.disabled = False
             self.progress.value = 100
             self.progress_label.text = 'Complete!'
@@ -429,14 +494,29 @@ class MainScreen(Screen):
 
     def refresh_files_list(self):
         self.files_list.clear_widgets()
-        download_dir = get_download_path()
-        if not os.path.exists(download_dir):
+        try:
+            download_dir = get_download_path()
+            files = sorted(
+                (f for f in os.listdir(download_dir) if not f.startswith('.')),
+                reverse=True,
+            )
+        except Exception as e:
+            self.files_list.add_widget(make_label(
+                f'  Cannot open download folder: {e}',
+                font_size=dp(13), color=ERROR_COLOR, height=dp(32),
+            ))
             return
 
-        files = sorted(os.listdir(download_dir), reverse=True)
+        self.files_list.add_widget(make_label(
+            f'  Saved to: {download_dir}',
+            font_size=dp(12), color=HINT_COLOR, height=dp(28),
+        ))
         for fname in files[:50]:
             fpath = os.path.join(download_dir, fname)
-            size_mb = os.path.getsize(fpath) / (1024 * 1024)
+            try:
+                size_mb = os.path.getsize(fpath) / (1024 * 1024)
+            except OSError:
+                continue
             lbl = make_label(
                 f'  {fname}  ({size_mb:.1f} MB)',
                 font_size=dp(13),
